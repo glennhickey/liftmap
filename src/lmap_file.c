@@ -1599,6 +1599,53 @@ static int cmp_run_key(const lmap_run *p, const lmap_run *q, int K) {
 static int cmp_run_key0(const void *x, const void *y) { return cmp_run_key(x, y, 0); }
 static int cmp_run_key1(const void *x, const void *y) { return cmp_run_key(x, y, 1); }
 
+static int cmp_run_key0(const void *x, const void *y);
+static int cmp_run_key1(const void *x, const void *y);
+
+/* Sort runs on key axis K, in cmp_run_key's order.  The stored order is already by the other
+ * axis (order a: by a; order b: by (b, a)), so a stable sort on the key alone gives that
+ * order unless two runs share both coordinates: LSD radix on the key's offset from the
+ * least, 11 bits a pass -- two passes for a chunk within the span cap -- after a check that
+ * the runs are not in order already, and qsort if a check after finds them still out of
+ * order.  0, or -1 if out of memory. */
+static int sort_runs_by_key(lmap_run *runs, uint32_t n, int K) {
+    if (n < 2) return 0;
+    int64_t lo = rkey(&runs[0], K), hi = lo;
+    int sorted = 1;
+    for (uint32_t i = 1; i < n; i++) {
+        int64_t k = rkey(&runs[i], K);
+        if (k < lo) lo = k;
+        if (k > hi) hi = k;
+        if (sorted && cmp_run_key(&runs[i - 1], &runs[i], K) > 0) sorted = 0;
+    }
+    if (sorted) return 0;
+    lmap_run *tmp = malloc((size_t)n * sizeof *tmp);
+    if (!tmp) return -1;
+    const uint64_t range = (uint64_t)hi - (uint64_t)lo;
+    lmap_run *src = runs, *dst = tmp;
+    uint32_t count[2048];
+    for (int shift = 0; shift < 64 && (range >> shift) != 0; shift += 11) {
+        memset(count, 0, sizeof count);
+        for (uint32_t i = 0; i < n; i++) count[(((uint64_t)rkey(&src[i], K) - (uint64_t)lo) >> shift) & 2047]++;
+        uint32_t at = 0;
+        for (int d = 0; d < 2048; d++) {
+            uint32_t c = count[d];
+            count[d] = at;
+            at += c;
+        }
+        for (uint32_t i = 0; i < n; i++) dst[count[(((uint64_t)rkey(&src[i], K) - (uint64_t)lo) >> shift) & 2047]++] = src[i];
+        lmap_run *t = src; src = dst; dst = t;
+    }
+    if (src != runs) memcpy(runs, src, (size_t)n * sizeof *runs);
+    free(tmp);
+    for (uint32_t i = 1; i < n; i++)
+        if (cmp_run_key(&runs[i - 1], &runs[i], K) > 0) {
+            qsort(runs, n, sizeof *runs, K ? cmp_run_key1 : cmp_run_key0);
+            break;
+        }
+    return 0;
+}
+
 typedef struct { uint64_t key; uint32_t cid; } keyed_id;
 static int cmp_keyed_id(const void *x, const void *y) {
     const keyed_id *p = x, *q = y;
@@ -1733,7 +1780,9 @@ static dchunk *acquire(lmap_cursor *c, uint32_t pos, int64_t lo, int64_t hi) {
             }
             d->n = m; d->partial = 1;
         }
-        qsort(d->runs, d->n, sizeof *d->runs, c->K ? cmp_run_key1 : cmp_run_key0);
+        if (sort_runs_by_key(d->runs, d->n, c->K) != 0) {
+            free(d->runs); free(d->mep); free(d); return NULL;
+        }
     }
     int64_t run = 0;
     for (uint32_t i = 0; i < d->n; i++) {
