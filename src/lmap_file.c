@@ -64,21 +64,32 @@ static void vec_free(vec *v) { free(v->p); v->p=NULL; v->n=v->cap=0; }
 /* ------------------------------------------------ per-stream raw deflate
  * Raw deflate (no zlib wrapper): each stream would otherwise pay a 2-byte header and a
  * 4-byte Adler checksum, and a file has four streams per chunk and ~10^4 chunks.  The
- * section CRC already covers integrity. */
+ * section CRC already covers integrity.
+ *
+ * A stream is kept deflated only where that makes it smaller, so the output buffer is n
+ * bytes and a stream that does not finish inside it is stored verbatim.  Returns 0 with
+ * *out set, 1 when deflating would not make the stream smaller, -1 on failure.
+ *
+ * deflate returns Z_OK, not Z_STREAM_END, when its output exactly fills the buffer, even
+ * though all of it was written.  With a buffer of deflateBound bytes that failed the
+ * writer on a stream that deflated to exactly the bound (15 incompressible bytes to 20,
+ * one branch in 1,152 of the 577-way's zoom levels).  With n bytes, every stream that
+ * deflates to fewer than n finishes with room to spare. */
 static int raw_deflate(const uint8_t *in, size_t n, uint8_t **out, size_t *outn) {
+    if (n < 2) return 1;
     z_stream z; memset(&z, 0, sizeof z);
     if (deflateInit2(&z, 9, Z_DEFLATED, -15, 9, Z_DEFAULT_STRATEGY) != Z_OK) return -1;
-    uLong cap = deflateBound(&z, (uLong)n);
-    uint8_t *buf = malloc(cap ? cap : 1);
+    size_t cap = n;
+    uint8_t *buf = malloc(cap);
     if (!buf) { deflateEnd(&z); return -1; }
     z.next_in = (Bytef *)in; z.avail_in = (uInt)n;
     z.next_out = buf; z.avail_out = (uInt)cap;
     int rc = deflate(&z, Z_FINISH);
     size_t got = cap - z.avail_out;
     deflateEnd(&z);
-    if (rc != Z_STREAM_END) { free(buf); return -1; }
-    *out = buf; *outn = got;
-    return 0;
+    if (rc == Z_STREAM_END && got < n) { *out = buf; *outn = got; return 0; }
+    free(buf);
+    return rc == Z_STREAM_END || rc == Z_OK || rc == Z_BUF_ERROR ? 1 : -1;
 }
 
 /* Inflate exactly `want` bytes from exactly `n` bytes of input, or fail. */
@@ -280,8 +291,9 @@ static int emit_chunk(lmap_writer *w, const lmap_run *runs, uint32_t n, uint32_t
         stored[i] = st[i].n;
         if (w->codec == LMAP_CODEC_DEFLATE && st[i].n > 0) {
             uint8_t *z = NULL; size_t zn = 0;
-            if (raw_deflate(st[i].p, st[i].n, &z, &zn) != 0) { bad = 1; break; }
-            if (zn < st[i].n) { packed[i] = z; stored[i] = zn; } else free(z);
+            int rc = raw_deflate(st[i].p, st[i].n, &z, &zn);
+            if (rc < 0) { bad = 1; break; }
+            if (rc == 0) { packed[i] = z; stored[i] = zn; }
         }
     }
     vec blob = {0};

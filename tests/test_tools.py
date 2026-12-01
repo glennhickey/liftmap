@@ -10,10 +10,11 @@ copy gzipped) and as UCSC chain (built from the base pairs, not from the PAF).  
   * single-base lifts from axis a and from axis b match the oracle, strand included
   * axis-a overlap is refused by default and accepted with --allow-overlap
   * verify passes, and robust's corruption checks pass on a generated file
+  * chunks whose streams deflate cannot shrink are written and read back
 
 usage: python3 tests/test_tools.py [bin_dir]
 """
-import gzip, os, random, subprocess, sys, tempfile
+import gzip, os, random, struct, subprocess, sys, tempfile
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), '..', 'bin')
 LM = os.path.join(BIN, 'liftmap')
@@ -477,6 +478,21 @@ def main():
     if os.path.exists(robust):
         r = subprocess.run([robust, L1], capture_output=True, text=True)
         check('robust (corruption detection) passes on a generated file', r.returncode == 0)
+
+    roundtrip = os.path.join(BIN, 'roundtrip')
+    if os.path.exists(roundtrip):
+        # chunks of three runs with random 28-bit gaps: every stream is a few incompressible
+        # bytes, which deflate cannot shrink, so the writer must store them verbatim
+        tiny = os.path.join(wd, 'tiny.bin')
+        with open(tiny, 'wb') as f:
+            a = 0
+            for _ in range(2000):
+                a += rnd.randint(1, 1 << 28)
+                n = rnd.randint(1, 1 << 16)
+                f.write(struct.pack('<qqqqii', a, rnd.randint(0, 900000), n, rnd.randint(0, 1), 0, 0))
+                a += n
+        r = subprocess.run([roundtrip, tiny, os.path.join(wd, 'tiny.lmap'), '3'], capture_output=True, text=True)
+        check('tiny incompressible chunks are stored verbatim and read back', r.returncode == 0)
 
     print(('ALL PASS' if not fails else 'FAILURES') + f' ({fails} failures)')
     sys.exit(1 if fails else 0)
