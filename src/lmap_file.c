@@ -10,7 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
+#include <errno.h>
 #include <zlib.h>
+
+#ifdef LMAP_TEST_RUN_CAP                    /* test builds only: see lmap_file.h */
+int64_t lmap_test_run_cap = LMAP_TEST_RUN_CAP;
+int64_t (*lmap_test_piece_len)(int64_t len, int64_t done, int64_t cap) = NULL;
+#endif
 
 /* ------------------------------------------- little-endian load/store helpers
  * Everything on disk is serialized through these, so the format does not depend
@@ -54,6 +61,7 @@ static int vec_need(vec *v, size_t extra) {
     v->p = q; v->cap = cap; return 0;
 }
 static int vec_put(vec *v, const void *src, size_t n) {
+    if (n == 0) return 0;                 /* memcpy's pointers must be valid even for 0 */
     if (vec_need(v, n) != 0) return -1;
     memcpy(v->p + v->n, src, n); v->n += n; return 0;
 }
@@ -122,6 +130,7 @@ struct lmap_writer {
     uint32_t count;  uint64_t bspan;  int codec;  int order;  int a_overlap;
 
     wmember *mem[2];  uint32_t n_mem[2], cap_mem[2];
+    uint64_t names_len[2];                           /* each axis's name blob, so far */
 
     lmap_run *pend;  uint32_t n_pend, cap_pend;      /* runs in the open chunk */
     uint32_t  pend_amem, pend_bmem;
@@ -139,6 +148,10 @@ struct lmap_writer {
 
     /* order b: one whole axis-a member buffered, with each run's axis-b member */
     struct brun { lmap_run r; uint32_t bm; } *bbuf;  uint32_t n_bbuf, cap_bbuf, bbuf_amem;
+    int pieces;                              /* some run was stored as pieces (order a only) */
+    uint64_t grp_names_len[2];               /* each axis's group name blob, so far */
+    char err[320];                           /* why the latest call failed; "" if it did not */
+    char ferr[320];                          /* why the writer failed, once failed */
     /* The runs section is written to the file as chunks are encoded, straight after the
      * header, so the payload never accumulates in memory; everything else -- directories,
      * metadata, groups -- follows it at close, and the header is written last. */
@@ -168,45 +181,86 @@ lmap_writer *lmap_writer_open(const char *path, const char *profile) {
     return w;
 }
 
-static int writer_has_runs(const lmap_writer *w);
+/* ------------------------------------------------------------ writer errors
+ *
+ * Every public writer call that fails says why in w->err, and every call starts by
+ * clearing it, so lmap_writer_error always describes the latest call.  A failure that
+ * leaves the writer unusable (a run out of order, a chunk that could not be written)
+ * fails it: its reason is kept in w->ferr, and every later call fails giving it. */
 
-int lmap_writer_set_params(lmap_writer *w, uint32_t count, uint64_t bspan, int codec) {
-    if (!w || writer_has_runs(w)) return -1;            /* only before any run */
-    if (count == 0 || count > LMAP_MAX_CHUNK_RUNS) return -1;
-    if (codec != LMAP_CODEC_NONE && codec != LMAP_CODEC_DEFLATE) return -1;
-    w->count = count; w->bspan = bspan; w->codec = codec; return 0;
+/* This call fails, saying why; -1. */
+static int wfail(lmap_writer *w, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(w->err, sizeof w->err, fmt, ap);
+    va_end(ap);
+    return -1;
 }
+
+/* This call fails and so does the writer, with the reason already in w->err; -1. */
+static int wfailed(lmap_writer *w) {
+    if (!w->err[0]) snprintf(w->err, sizeof w->err, "a chunk could not be written");
+    snprintf(w->ferr, sizeof w->ferr, "%s", w->err);
+    w->failed = 1;
+    return -1;
+}
+
+/* At the start of every public writer call but lmap_writer_error, abort and close: clear
+ * the message, and refuse to go on once the writer has failed -- no call has a reason to
+ * work on a failed writer. */
+#define WSTART(w) do { (w)->err[0] = 0; \
+    if ((w)->failed) return wfail((w), "the writer failed earlier: %s", (w)->ferr); } while (0)
+
+const char *lmap_writer_error(const lmap_writer *w) { return w ? w->err : "no writer"; }
 
 static int writer_has_runs(const lmap_writer *w) { return w->n_chunks || w->n_pend || w->n_bbuf; }
 
+int lmap_writer_set_params(lmap_writer *w, uint32_t count, uint64_t bspan, int codec) {
+    if (!w) return -1;
+    WSTART(w);
+    if (writer_has_runs(w)) return wfail(w, "chunk parameters are set before the first run");
+    if (count == 0 || count > LMAP_MAX_CHUNK_RUNS) return wfail(w, "a chunk holds 1 to 2^24 runs, not %u", count);
+    if (codec != LMAP_CODEC_NONE && codec != LMAP_CODEC_DEFLATE) return wfail(w, "no codec %d", codec);
+    w->count = count; w->bspan = bspan; w->codec = codec; return 0;
+}
+
 int lmap_writer_set_order(lmap_writer *w, int order) {
-    if (!w || writer_has_runs(w)) return -1;            /* only before any run */
-    if (order != LMAP_ORDER_A && order != LMAP_ORDER_B) return -1;
-    if (w->a_overlap && order != LMAP_ORDER_B) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if (writer_has_runs(w)) return wfail(w, "the order is set before the first run");
+    if (order != LMAP_ORDER_A && order != LMAP_ORDER_B) return wfail(w, "no order %d", order);
+    if (w->a_overlap && order != LMAP_ORDER_B) return wfail(w, "axis-a overlap needs order b");
     w->order = order; return 0;
 }
 
 int lmap_writer_set_a_overlap(lmap_writer *w) {
     /* Order a stores a as an unsigned delta from the previous run's end, which cannot
      * go backwards; order b stores it zigzag against the previous run's start. */
-    if (!w || writer_has_runs(w) || w->order != LMAP_ORDER_B) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if (writer_has_runs(w)) return wfail(w, "axis-a overlap is declared before the first run");
+    if (w->order != LMAP_ORDER_B) return wfail(w, "axis-a overlap needs order b (set it first)");
     w->a_overlap = 1; return 0;
 }
 
 int lmap_writer_add_section(lmap_writer *w, const char *id, const void *data, size_t n) {
-    if (!w || w->failed || !id || strncmp(id, "x.", 2) != 0 || strlen(id) > 255) return -1;
-    if (n && !data) return -1;
-    for (uint32_t i = 0; i < w->n_xs; i++) if (!strcmp(w->xs[i].id, id)) return -1;  /* unique */
+    if (!w) return -1;
+    WSTART(w);
+    if (!id || strncmp(id, "x.", 2) != 0 || strlen(id) > 255)
+        return wfail(w, "an application section's id begins \"x.\" and is at most 255 bytes");
+    if (n && !data) return wfail(w, "section %.100s has no data", id);
+    for (uint32_t i = 0; i < w->n_xs; i++)                          /* unique */
+        if (!strcmp(w->xs[i].id, id)) return wfail(w, "a second section %.100s", id);
     if (w->n_xs == w->cap_xs) {
         uint32_t cap = w->cap_xs ? w->cap_xs * 2 : 4;
         struct xsec *nx = realloc(w->xs, cap * sizeof *nx);
-        if (!nx) return -1;
+        if (!nx) return wfail(w, "out of memory");
         w->xs = nx; w->cap_xs = cap;
     }
     struct xsec *x = &w->xs[w->n_xs];
     x->id = strdup(id);
     x->p = malloc(n ? n : 1);
-    if (!x->id || !x->p) { free(x->id); free(x->p); return -1; }
+    if (!x->id || !x->p) { free(x->id); free(x->p); return wfail(w, "out of memory"); }
     if (n) memcpy(x->p, data, n);
     x->n = n;
     w->n_xs++;
@@ -214,61 +268,101 @@ int lmap_writer_add_section(lmap_writer *w, const char *id, const void *data, si
 }
 
 int lmap_writer_set_meta(lmap_writer *w, const char *key, const char *value) {
-    if (!w || w->failed || !key || !value || !*key || strlen(key) > 255) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if (!key || !value || !*key || strlen(key) > 255) return wfail(w, "a metadata key is 1 to 255 bytes, with a value");
+    if ((uint64_t)strlen(value) > UINT32_MAX) return wfail(w, "the value of %.100s passes 2^32 - 1 bytes", key);
     for (uint32_t i = 0; i < w->n_meta; i++)
         if (!strcmp(w->meta[i].k, key)) {
             char *v = strdup(value);
-            if (!v) return -1;
+            if (!v) return wfail(w, "out of memory");
             free(w->meta[i].v); w->meta[i].v = v;
             return 0;
         }
     if (w->n_meta == w->cap_meta) {
         uint32_t cap = w->cap_meta ? w->cap_meta * 2 : 8;
         struct kv *nm = realloc(w->meta, cap * sizeof *nm);
-        if (!nm) return -1;
+        if (!nm) return wfail(w, "out of memory");
         w->meta = nm; w->cap_meta = cap;
     }
     char *k = strdup(key), *v = strdup(value);
-    if (!k || !v) { free(k); free(v); return -1; }
+    if (!k || !v) { free(k); free(v); return wfail(w, "out of memory"); }
     w->meta[w->n_meta].k = k; w->meta[w->n_meta].v = v; w->n_meta++;
     return 0;
 }
 
 int32_t lmap_writer_add_group(lmap_writer *w, int axis, const char *name) {
-    if (!w || w->failed || (axis != 0 && axis != 1) || !name || !*name) return -1;
-    for (uint32_t i = 0; i < w->n_grp[axis]; i++) if (!strcmp(w->grp[axis][i], name)) return -1;
-    if (w->n_grp[axis] >= (uint32_t)INT32_MAX) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if ((axis != 0 && axis != 1) || !name || !*name) return wfail(w, "a group needs axis 0 or 1 and a name");
+    for (uint32_t i = 0; i < w->n_grp[axis]; i++)
+        if (!strcmp(w->grp[axis][i], name)) return wfail(w, "a second group %.100s on axis %c", name, 'a' + axis);
+    if (w->n_grp[axis] >= (uint32_t)INT32_MAX) return wfail(w, "more than 2^31 - 1 groups on axis %c", 'a' + axis);
+    /* grp.a / grp.b hold each name's offset in the name blob as a u32 (SPEC 2.4a) */
+    size_t L = strlen(name);
+    if ((uint64_t)L > 0xFFFFFFFFull - w->grp_names_len[axis])
+        return wfail(w, "the names of axis %c's groups would pass 2^32 - 1 bytes", 'a' + axis);
     if (w->n_grp[axis] == w->cap_grp[axis]) {
         uint32_t cap = w->cap_grp[axis] ? w->cap_grp[axis] * 2 : 16;
         char **ng = realloc(w->grp[axis], cap * sizeof *ng);
-        if (!ng) return -1;
+        if (!ng) return wfail(w, "out of memory");
         w->grp[axis] = ng; w->cap_grp[axis] = cap;
     }
-    if (!(w->grp[axis][w->n_grp[axis]] = strdup(name))) return -1;
+    if (!(w->grp[axis][w->n_grp[axis]] = strdup(name))) return wfail(w, "out of memory");
+    w->grp_names_len[axis] += L;
     return (int32_t)w->n_grp[axis]++;
 }
 
 int lmap_writer_set_member_group(lmap_writer *w, int axis, uint32_t member, uint32_t group) {
-    if (!w || w->failed || (axis != 0 && axis != 1) || member >= w->n_mem[axis] ||
-        group >= w->n_grp[axis]) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if (axis != 0 && axis != 1) return wfail(w, "no axis %d", axis);
+    if (member >= w->n_mem[axis]) return wfail(w, "no member %u on axis %c", member, 'a' + axis);
+    if (group >= w->n_grp[axis]) return wfail(w, "no group %u on axis %c", group, 'a' + axis);
     w->mem[axis][member].group = group;
     return 0;
 }
 
+/* Order b holds one axis-a member's runs, counted in a u32: room for one more, or -1. */
+static int bbuf_room(lmap_writer *w) {
+    if (w->n_bbuf < w->cap_bbuf) return 0;
+    if (w->n_bbuf == UINT32_MAX) return wfail(w, "an axis-a member with more than 2^32 - 1 runs in order b");
+    uint32_t cap = !w->cap_bbuf ? 4096 : w->cap_bbuf > UINT32_MAX / 2 ? UINT32_MAX : w->cap_bbuf * 2;
+    struct brun *nb = realloc(w->bbuf, (size_t)cap * sizeof *nb);
+    if (!nb) return wfail(w, "out of memory");
+    w->bbuf = nb; w->cap_bbuf = cap;
+    return 0;
+}
+
 int32_t lmap_writer_add_member(lmap_writer *w, int axis, const char *name, uint64_t length) {
-    if (!w || (axis != 0 && axis != 1) || !name) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if ((axis != 0 && axis != 1) || !name) return wfail(w, "a member needs axis 0 or 1 and a name");
+    /* Ids are returned as int32_t, and mem.a / mem.b hold the name blob's length and each
+     * name's offset in it as u32 (SPEC 2.4): refuse the member that would pass either,
+     * rather than wrap at close.  Positions are int64_t, so a member is at most 2^63 - 1
+     * long (SPEC 1.2), which readers check at open. */
+    size_t L = strlen(name);
+    if (w->n_mem[axis] >= (uint32_t)INT32_MAX)
+        return wfail(w, axis ? "more than 2^31 - 1 members on axis b" : "more than 2^31 - 1 members on axis a");
+    if ((uint64_t)L > 0xFFFFFFFFull - w->names_len[axis])
+        return wfail(w, axis ? "the names of axis b's members would pass 2^32 - 1 bytes"
+                             : "the names of axis a's members would pass 2^32 - 1 bytes");
+    if (length > (uint64_t)INT64_MAX)
+        return wfail(w, "a member of %llu bases: members are at most 2^63 - 1 long", (unsigned long long)length);
     if (w->n_mem[axis] == w->cap_mem[axis]) {
         uint32_t cap = w->cap_mem[axis] ? w->cap_mem[axis]*2 : 16;
         wmember *m = realloc(w->mem[axis], cap * sizeof *m);
-        if (!m) return -1;
+        if (!m) return wfail(w, "out of memory");
         w->mem[axis] = m; w->cap_mem[axis] = cap;
     }
     wmember *m = &w->mem[axis][w->n_mem[axis]];
     memset(m, 0, sizeof *m);
     m->name = strdup(name);
-    if (!m->name) return -1;
+    if (!m->name) return wfail(w, "out of memory");
     m->length = length;
     m->group = LMAP_NO_GROUP;
+    w->names_len[axis] += L;
     return (int32_t)w->n_mem[axis]++;
 }
 
@@ -277,7 +371,7 @@ int32_t lmap_writer_add_member(lmap_writer *w, int axis, const char *name, uint6
 static int emit_chunk(lmap_writer *w, const lmap_run *runs, uint32_t n, uint32_t am, uint32_t bm) {
     if (n == 0) return 0;
     lmap_buf st[LMAP_N_STREAMS];
-    if (lmap_encode_chunk(runs, n, w->order, st) != 0) return -1;
+    if (lmap_encode_chunk(runs, n, w->order, st) != 0) return wfail(w, "cannot encode a chunk: out of memory");
 
     /* Chunk blob (SPEC 2.2): u32 raw_len[4], u32 stored_len[4], then the four stored
      * streams.  A stream is deflated only where that makes it smaller; otherwise it is
@@ -303,14 +397,22 @@ static int emit_chunk(lmap_writer *w, const lmap_run *runs, uint32_t n, uint32_t
     for (int i = 0; !bad && i < LMAP_N_STREAMS; i++)
         bad |= vec_put(&blob, packed[i] ? packed[i] : st[i].p, stored[i]);
     for (int i = 0; i < LMAP_N_STREAMS; i++) { free(packed[i]); lmap_buf_free(&st[i]); }
-    if (bad) { vec_free(&blob); return -1; }
+    if (bad) {
+        vec_free(&blob);
+        return wfail(w, 16 + rawsum > LMAP_MAX_CHUNK_RAW ? "a chunk's streams pass 2^30 bytes" : "cannot compress a chunk: out of memory");
+    }
     const uint8_t *body = blob.p; size_t bodylen = blob.n;
     uint32_t rawlen32 = (uint32_t)(16 + rawsum);
 
     if (w->n_chunks == w->cap_chunks) {
-        uint32_t cap = w->cap_chunks ? w->cap_chunks*2 : 256;
-        lmap_chunk *c = realloc(w->chunks, cap * sizeof *c);
-        if (!c) { vec_free(&blob); return -1; }
+        /* chunk ids are u32 (dir.b, dir.crc's n_chunks): stop at the last one */
+        if (w->n_chunks == UINT32_MAX) {
+            vec_free(&blob);
+            return wfail(w, "more than 2^32 - 1 chunks");
+        }
+        uint32_t cap = !w->cap_chunks ? 256 : w->cap_chunks > UINT32_MAX / 2 ? UINT32_MAX : w->cap_chunks * 2;
+        lmap_chunk *c = realloc(w->chunks, (size_t)cap * sizeof *c);
+        if (!c) { vec_free(&blob); return wfail(w, "out of memory"); }
         w->chunks = c; w->cap_chunks = cap;
     }
     /* extents from min/max: the stored order is only sorted on its own axis */
@@ -324,7 +426,10 @@ static int emit_chunk(lmap_writer *w, const lmap_run *runs, uint32_t n, uint32_t
     }
     uint64_t a_span64 = (uint64_t)(amax - amin);
     uint64_t b_span64 = (uint64_t)(bmax - bmin);
-    if (a_span64 > 0xFFFFFFFFull || b_span64 > 0xFFFFFFFFull) { vec_free(&blob); return -1; }
+    if (a_span64 > LMAP_RUN_MAX || b_span64 > LMAP_RUN_MAX) {             /* callers cut before this */
+        vec_free(&blob);
+        return wfail(w, "a chunk wider than %llu bases (an internal error)", (unsigned long long)LMAP_RUN_MAX);
+    }
 
     lmap_chunk *c = &w->chunks[w->n_chunks];
     memset(c, 0, sizeof *c);
@@ -351,7 +456,7 @@ static int emit_chunk(lmap_writer *w, const lmap_run *runs, uint32_t n, uint32_t
         w->runs_len += bodylen;
     }
     vec_free(&blob);
-    if (rc != 0) return -1;
+    if (rc != 0) return wfail(w, "cannot write %.200s: %s", w->tmp, strerror(errno));
 
     w->n_chunks++;
     return 0;
@@ -386,7 +491,7 @@ static int flush_member_b(lmap_writer *w) {
     if (n == 0) return 0;
     qsort(w->bbuf, n, sizeof *w->bbuf, cmp_brun);
     lmap_run *tmp = malloc((size_t)(n < w->count ? n : w->count) * sizeof *tmp);
-    if (!tmp) return -1;
+    if (!tmp) return wfail(w, "out of memory");
     uint32_t i = 0;
     int rc = 0;
     while (i < n && rc == 0) {
@@ -400,7 +505,7 @@ static int flush_member_b(lmap_writer *w) {
             int64_t nalo = r->a < alo ? r->a : alo;
             int64_t nahi = r->a + r->len > ahi ? r->a + r->len : ahi;
             if (w->bspan && (uint64_t)(nbhi - blo) > w->bspan) break;
-            if ((uint64_t)(nbhi - blo) > 0xFFFFFFFFull || (uint64_t)(nahi - nalo) > 0xFFFFFFFFull) break;
+            if ((uint64_t)(nbhi - blo) > LMAP_RUN_MAX || (uint64_t)(nahi - nalo) > LMAP_RUN_MAX) break;
             bhi = nbhi; alo = nalo; ahi = nahi; j++;
         }
         for (uint32_t k = i; k < j; k++) tmp[k - i] = w->bbuf[k].r;
@@ -414,32 +519,63 @@ static int flush_member_b(lmap_writer *w) {
 
 int lmap_writer_add_run(lmap_writer *w, uint32_t a_member, uint32_t b_member,
                         int64_t a, int64_t b, int64_t len, uint8_t strand) {
-    if (!w || w->failed) return -1;
-    if (a < 0 || b < 0 || len < 1) return -1;
-    if (a_member >= w->n_mem[0] || b_member >= w->n_mem[1]) return -1;
-    if (len > INT64_MAX - a || len > INT64_MAX - b) return -1;
+    if (!w) return -1;
+    WSTART(w);
+    if (a < 0 || b < 0 || len < 1) return wfail(w, "a run at a negative position, or shorter than 1");
+    if (a_member >= w->n_mem[0] || b_member >= w->n_mem[1]) return wfail(w, "a run on a member that was not added");
+    if (len > INT64_MAX - a || len > INT64_MAX - b) return wfail(w, "a run that ends past 2^63 - 1");
     /* A run must lie inside both members (SPEC 1.2).  The reader rejects a chunk
      * whose extent passes its member's end, so accepting one here would write a
      * file that cannot be opened. */
-    if ((uint64_t)(a + len) > w->mem[0][a_member].length ||
-        (uint64_t)(b + len) > w->mem[1][b_member].length) return -1;
+    wmember *am = &w->mem[0][a_member];
+    if ((uint64_t)(a + len) > am->length)
+        return wfail(w, "a run past the end of axis-a member %.100s (%llu)", am->name, (unsigned long long)am->length);
+    if ((uint64_t)(b + len) > w->mem[1][b_member].length)
+        return wfail(w, "a run past the end of axis-b member %.100s (%llu)", w->mem[1][b_member].name,
+                     (unsigned long long)w->mem[1][b_member].length);
 
     /* Axis a is a partial function (SPEC 1.2): a member's runs must not overlap or
      * go backwards, and that has to hold across chunks, not just inside one --
      * otherwise two chunks of the same member can claim the same bases. */
-    wmember *am = &w->mem[0][a_member];
-    if (am->has_runs && a < am->last_a_exit && !w->a_overlap) { w->failed = 1; return -1; }
+    if (am->has_runs && a < am->last_a_exit && !w->a_overlap) {
+        wfail(w, "a run at %lld of axis-a member %.100s, before %lld where its previous run ends: a member's "
+              "runs must arrive in order without overlapping", (long long)a, am->name, (long long)am->last_a_exit);
+        return wfailed(w);
+    }
+
+    /* Longer than a chunk can hold (SPEC 1.2a): abutting pieces in axis-a order, each
+     * stored alone in a chunk, which is how readers find them again.  A reverse run pairs
+     * a+i with b+len-1-i, so its later pieces take axis b from the top down.  Order a
+     * only: there a member's runs cannot overlap on axis a, which is what makes the
+     * joining unambiguous (1.2a).  Elsewhere the run is refused, and the writer stays
+     * usable. */
+    if ((uint64_t)len > LMAP_RUN_MAX) {
+        if (w->order != LMAP_ORDER_A)
+            return wfail(w, "a run of %lld bases in order b: a run longer than %llu is stored as pieces, "
+                         "which only order a allows", (long long)len, (unsigned long long)LMAP_RUN_MAX);
+        if (flush_chunk(w) != 0) return wfailed(w);
+        for (int64_t done = 0; done < len; ) {
+            int64_t plen = (uint64_t)(len - done) > LMAP_RUN_MAX ? (int64_t)LMAP_RUN_MAX : len - done;
+#ifdef LMAP_TEST_RUN_CAP
+            if (lmap_test_piece_len) {
+                int64_t p = lmap_test_piece_len(len, done, (int64_t)LMAP_RUN_MAX);
+                if (p >= 1 && p <= plen) plen = p;
+            }
+#endif
+            lmap_run p = { a + done, strand ? b + len - done - plen : b + done, plen, (uint8_t)(strand ? 1 : 0) };
+            if (emit_chunk(w, &p, 1, a_member, b_member) != 0) return wfailed(w);
+            done += plen;
+        }
+        am->last_a_exit = a + len; am->has_runs = 1;
+        w->pieces = 1;
+        return 0;
+    }
 
     if (w->order == LMAP_ORDER_B) {
         if (w->n_bbuf && a_member != w->bbuf_amem) {
-            if (flush_member_b(w) != 0) { w->failed = 1; return -1; }
+            if (flush_member_b(w) != 0) return wfailed(w);
         }
-        if (w->n_bbuf == w->cap_bbuf) {
-            uint32_t cap = w->cap_bbuf ? w->cap_bbuf * 2 : 4096;
-            struct brun *nb = realloc(w->bbuf, (size_t)cap * sizeof *nb);
-            if (!nb) { w->failed = 1; return -1; }
-            w->bbuf = nb; w->cap_bbuf = cap;
-        }
+        if (bbuf_room(w) != 0) return wfailed(w);
         struct brun *br = &w->bbuf[w->n_bbuf++];
         br->r.a = a; br->r.b = b; br->r.len = len; br->r.strand = strand ? 1 : 0;
         br->bm = b_member;
@@ -462,8 +598,8 @@ int lmap_writer_add_run(lmap_writer *w, uint32_t a_member, uint32_t b_member,
               (w->n_pend >= w->count ||
                a_member != w->pend_amem || b_member != w->pend_bmem ||
                (w->bspan && (nhi - nlo) > w->bspan) ||
-               na_span > 0xFFFFFFFFull || (nhi - nlo) > 0xFFFFFFFFull);
-    if (cut) { if (flush_chunk(w) != 0) { w->failed = 1; return -1; } }
+               na_span > LMAP_RUN_MAX || (nhi - nlo) > LMAP_RUN_MAX);
+    if (cut) { if (flush_chunk(w) != 0) return wfailed(w); }
 
     if (w->n_pend == 0) {
         w->pend_amem = a_member; w->pend_bmem = b_member;
@@ -475,7 +611,7 @@ int lmap_writer_add_run(lmap_writer *w, uint32_t a_member, uint32_t b_member,
     if (w->n_pend == w->cap_pend) {
         uint32_t cap = w->cap_pend ? w->cap_pend*2 : 1024;
         lmap_run *r = realloc(w->pend, cap * sizeof *r);
-        if (!r) { w->failed = 1; return -1; }
+        if (!r) { wfail(w, "out of memory"); return wfailed(w); }
         w->pend = r; w->cap_pend = cap;
     }
     lmap_run *r = &w->pend[w->n_pend++];
@@ -506,11 +642,14 @@ static int build_memdir(lmap_writer *w, int axis, vec *out) {
         if (vec_put(&names, w->mem[axis][i].name, L) != 0) goto fail;
         perm[i].name = w->mem[axis][i].name; perm[i].id = i;
     }
-    qsort(perm, n, sizeof *perm, cmp_by_name);
+    if (n > 1) qsort(perm, n, sizeof *perm, cmp_by_name);
     /* names must be unique per axis: lookups are by name, and the reader refuses a
      * directory whose names do not strictly increase */
     for (uint32_t i = 1; i < n; i++)
-        if (!strcmp(perm[i-1].name, perm[i].name)) { free(noff); free(nlen); free(perm); return -1; }
+        if (!strcmp(perm[i-1].name, perm[i].name)) goto fail;
+    /* offsets and the blob length are u32 (SPEC 2.4); add_member refuses the name that
+     * would pass that, so this only guards the casts above */
+    if ((uint64_t)names.n > 0xFFFFFFFFull) goto fail;
 
     if (vec_put32(out, n) != 0) goto fail;
     if (vec_put32(out, (uint32_t)names.n) != 0) goto fail;
@@ -555,6 +694,13 @@ static int cmp_by_b(const void *x, const void *y) {
     return p->id < q->id ? -1 : p->id > q->id;
 }
 
+int lmap_writer_flush(lmap_writer *w) {
+    if (!w) return -1;
+    WSTART(w);
+    if ((w->order == LMAP_ORDER_B ? flush_member_b(w) : flush_chunk(w)) != 0) return wfailed(w);
+    return 0;
+}
+
 int lmap_writer_close(lmap_writer *w) {
     if (!w) return -1;
     int rc = -1;
@@ -567,7 +713,7 @@ int lmap_writer_close(lmap_writer *w) {
      * so reordering the directory moves nothing on disk.  Per-member order across
      * chunks was enforced at add_run, so within a member this is also a_min order
      * with disjoint extents -- which is what makes a binary search over it valid. */
-    qsort(w->chunks, w->n_chunks, sizeof *w->chunks, cmp_chunk_a);
+    if (w->n_chunks > 1) qsort(w->chunks, w->n_chunks, sizeof *w->chunks, cmp_chunk_a);
     for (int ax = 0; ax < 2; ax++)
         for (uint32_t i = 0; i < w->n_mem[ax]; i++) {
             w->mem[ax][i].seen = 0; w->mem[ax][i].first_chunk = 0; w->mem[ax][i].n_chunks = 0;
@@ -603,7 +749,7 @@ int lmap_writer_close(lmap_writer *w) {
             perm[i].b_min = w->chunks[i].b_min;
             perm[i].id = i;
         }
-        qsort(perm, w->n_chunks, sizeof *perm, cmp_by_b);
+        if (w->n_chunks > 1) qsort(perm, w->n_chunks, sizeof *perm, cmp_by_b);
         uint64_t run_max = 0;
         int bad = 0;
         for (uint32_t i = 0; i < w->n_chunks; i++) {
@@ -629,7 +775,8 @@ int lmap_writer_close(lmap_writer *w) {
         memcpy(hdr, LMAP_MAGIC, 8);
         st32(hdr + 8, LMAP_FORMAT_MAJOR); st32(hdr + 12, 0);
         st64(hdr + 16, (w->order == LMAP_ORDER_B ? LMAP_FEAT_ORDER_B : 0) |
-                       (w->a_overlap ? LMAP_FEAT_A_OVERLAP : 0));
+                       (w->a_overlap ? LMAP_FEAT_A_OVERLAP : 0) |
+                       (w->pieces ? LMAP_FEAT_PIECES : 0));
         strncpy((char *)hdr + 24, w->profile, 31);
         hdr_crc = crc_all(hdr, sizeof hdr);
         /* over the placeholder written at open; then back to the end */
@@ -660,11 +807,11 @@ int lmap_writer_close(lmap_writer *w) {
     /* --- grp.a / grp.b: u32 n_groups, u32 name_off[n+1], names, u32 group[n_members] --- */
     for (int ax = 0; ax < 2; ax++) {
         if (!w->n_grp[ax]) continue;
-        uint32_t off = 0;
+        uint64_t off = 0;                    /* add_group keeps it within a u32 */
         int bad = vec_put32(&grp[ax], w->n_grp[ax]);
         for (uint32_t g = 0; !bad && g <= w->n_grp[ax]; g++) {
-            bad = vec_put32(&grp[ax], off);
-            if (g < w->n_grp[ax]) off += (uint32_t)strlen(w->grp[ax][g]);
+            bad = off > UINT32_MAX || vec_put32(&grp[ax], (uint32_t)off);
+            if (g < w->n_grp[ax]) off += strlen(w->grp[ax][g]);
         }
         for (uint32_t g = 0; !bad && g < w->n_grp[ax]; g++)
             bad = vec_put(&grp[ax], w->grp[ax][g], strlen(w->grp[ax][g]));
@@ -677,13 +824,14 @@ int lmap_writer_close(lmap_writer *w) {
     {
         uint64_t nruns = 0, nbytes = 0;
         for (uint32_t i = 0; i < w->n_chunks; i++) { nruns += w->chunks[i].n_runs; nbytes += w->chunks[i].clen; }
-        uint32_t npages = (w->n_chunks + LMAP_DIR_PAGE - 1) / LMAP_DIR_PAGE;
+        /* in 64 bits: n_chunks + 4095 wraps a u32 past 2^32 - 4096 chunks */
+        uint64_t npages = ((uint64_t)w->n_chunks + LMAP_DIR_PAGE - 1) / LMAP_DIR_PAGE;
         int bad = vec_put32(&dcrc, LMAP_DIR_PAGE) || vec_put32(&dcrc, 0) ||
                   vec_put64(&dcrc, w->n_chunks) || vec_put64(&dcrc, nruns) || vec_put64(&dcrc, nbytes);
         const vec *secs[3] = { &dira, &dirax, &dirb };
         const size_t es[3] = { LMAP_DIRA_ENTRY, 8, LMAP_DIRB_ENTRY };
         for (int k = 0; !bad && k < 3; k++)
-            for (uint32_t pg = 0; !bad && pg < npages; pg++) {
+            for (uint64_t pg = 0; !bad && pg < npages; pg++) {
                 uint64_t first = (uint64_t)pg * LMAP_DIR_PAGE;
                 uint64_t cnt = w->n_chunks - first < LMAP_DIR_PAGE ? w->n_chunks - first : LMAP_DIR_PAGE;
                 bad = vec_put32(&dcrc, crc_all(secs[k]->p + first * es[k], cnt * es[k]));
@@ -800,6 +948,19 @@ void lmap_writer_abort(lmap_writer *w) {
 
 /* ================================================================== READER */
 
+/* One key member's runs stored as pieces (SPEC 1.2a), each joined into the run it is
+ * part of: in cursor order for that key axis, with the running max of the key end, and
+ * the ids of the pieces' chunks, sorted, which the cursor never opens. */
+typedef struct pset {
+    lmap_hit *run; int64_t *kmax; uint32_t n;
+    uint32_t *cid; uint32_t ncid;
+} pset;
+
+static void pset_free(pset *p) {
+    if (!p) return;
+    free(p->run); free(p->kmax); free(p->cid); free(p);
+}
+
 struct lmap_file {
     lmap_io *io; int own_io;
     char profile[32];
@@ -827,11 +988,21 @@ struct lmap_file {
     uint32_t *by_name[2];
     uint64_t runs_off, runs_len; uint32_t runs_crc;
     struct xent { char *id; uint64_t off, len; uint32_t crc; } *xs; uint32_t n_xs;
+    /* LMAP_FEAT_PIECES (SPEC 1.2a): runs stored as pieces, found per key member on first
+     * use (find_pieces) and installed atomically, like the directory pages */
+    int pieces;
+    struct pset **pset[2];                                   /* per member, NULL until found */
+    int nomem;                                               /* open: an allocation failed */
 };
 
+/* Allocations while opening: one that fails is remembered, so open reports ENOMEM rather
+ * than a damaged file. */
+static void *fmalloc(lmap_file *f, size_t n) { void *p = malloc(n); if (!p) f->nomem = 1; return p; }
+static void *fcalloc(lmap_file *f, size_t n, size_t k) { void *p = calloc(n, k); if (!p) f->nomem = 1; return p; }
+
 static int read_section_body(lmap_io *io, uint64_t off, uint64_t len, uint8_t **out) {
-    uint8_t *p = malloc(len ? (size_t)len : 1);
-    if (!p) return -1;
+    uint8_t *p = (uint64_t)(size_t)len != len ? NULL : malloc(len ? (size_t)len : 1);
+    if (!p) { errno = ENOMEM; return -1; }
     if (lmap_pread(io, p, (int64_t)off, (int64_t)len) != 0) { free(p); return -1; }
     *out = p; return 0;
 }
@@ -840,7 +1011,7 @@ static int parse_meta(lmap_file *f, const uint8_t *p, size_t n) {
     if (n < 4) return -1;
     uint32_t cnt = ld32(p);
     if ((uint64_t)cnt * 8 > n - 4) return -1;           /* each entry is at least 8 bytes */
-    f->meta = calloc(cnt ? cnt : 1, sizeof *f->meta);
+    f->meta = fcalloc(f, cnt ? cnt : 1, sizeof *f->meta);
     if (!f->meta) return -1;
     f->n_meta = cnt;
     size_t o = 4;
@@ -849,7 +1020,7 @@ static int parse_meta(lmap_file *f, const uint8_t *p, size_t n) {
             if (n - o < 4) return -1;
             uint32_t l = ld32(p + o); o += 4;
             if (l > n - o || memchr(p + o, 0, l)) return -1;
-            char *str = malloc((size_t)l + 1);
+            char *str = fmalloc(f, (size_t)l + 1);
             if (!str) return -1;
             memcpy(str, p + o, l); str[l] = 0; o += l;
             if (kv == 0) f->meta[i].k = str; else f->meta[i].v = str;
@@ -875,18 +1046,18 @@ static int parse_groups(lmap_file *f, int axis, const uint8_t *p, size_t n) {
     need += (uint64_t)blob + (uint64_t)nm * 4;
     if (need != n) return -1;
     const uint8_t *offs = p + 4, *names = offs + ((size_t)ng + 1) * 4, *memg = names + blob;
-    g->name = calloc(ng, sizeof *g->name);
-    g->by_name = malloc(ng * sizeof *g->by_name);
-    g->of_member = malloc((nm ? nm : 1) * sizeof *g->of_member);
-    g->first = calloc((size_t)ng + 1, sizeof *g->first);
-    g->list = malloc((nm ? nm : 1) * sizeof *g->list);
-    g->length = calloc(ng, sizeof *g->length);
+    g->name = fcalloc(f, ng, sizeof *g->name);
+    g->by_name = fmalloc(f, (size_t)ng * sizeof *g->by_name);
+    g->of_member = fmalloc(f, (nm ? nm : 1) * sizeof *g->of_member);
+    g->first = fcalloc(f, (size_t)ng + 1, sizeof *g->first);
+    g->list = fmalloc(f, (nm ? nm : 1) * sizeof *g->list);
+    g->length = fcalloc(f, ng, sizeof *g->length);
     if (!g->name || !g->by_name || !g->of_member || !g->first || !g->list || !g->length) return -1;
     g->n = ng;
     for (uint32_t i = 0; i < ng; i++) {
         uint32_t a = ld32(offs + (size_t)i * 4), b = ld32(offs + (size_t)(i + 1) * 4);
         if (a > b || b > blob || a == b || memchr(names + a, 0, b - a)) return -1;
-        if (!(g->name[i] = malloc((size_t)(b - a) + 1))) return -1;
+        if (!(g->name[i] = fmalloc(f, (size_t)(b - a) + 1))) return -1;
         memcpy(g->name[i], names + a, b - a); g->name[i][b - a] = 0;
     }
     for (uint32_t m = 0; m < nm; m++) {
@@ -896,7 +1067,7 @@ static int parse_groups(lmap_file *f, int axis, const uint8_t *p, size_t n) {
         if (gi != LMAP_NO_GROUP) { g->first[gi + 1]++; g->length[gi] += f->mem[axis][m].length; }
     }
     for (uint32_t i = 0; i < ng; i++) g->first[i + 1] += g->first[i];
-    uint32_t *fill = calloc(ng, sizeof *fill);
+    uint32_t *fill = fcalloc(f, ng, sizeof *fill);
     if (!fill) return -1;
     for (uint32_t r = 0; r < nm; r++) {                  /* members in name order */
         uint32_t m = f->by_name[axis][r], gi = g->of_member[m];
@@ -906,7 +1077,7 @@ static int parse_groups(lmap_file *f, int axis, const uint8_t *p, size_t n) {
     }
     free(fill);
     /* names unique: sort pointers, compare neighbours, then map back to ids */
-    char **sorted = malloc(ng * sizeof *sorted);
+    char **sorted = fmalloc(f, (size_t)ng * sizeof *sorted);
     if (!sorted) return -1;
     memcpy(sorted, g->name, ng * sizeof *sorted);
     qsort(sorted, ng, sizeof *sorted, cmp_str_ptr);
@@ -930,19 +1101,20 @@ static int parse_memdir(lmap_file *f, int axis, const uint8_t *p, size_t n) {
     if (need > (uint64_t)n) return -1;
     const uint8_t *e = p + 8;
     const uint8_t *names = e + (size_t)cnt * LMAP_MEM_ENTRY;
-    f->mem[axis] = calloc(cnt ? cnt : 1, sizeof *f->mem[axis]);
-    f->by_name[axis] = calloc(cnt ? cnt : 1, sizeof **f->by_name);
-    f->mrange[axis] = calloc(cnt ? cnt : 1, sizeof **f->mrange);
+    f->mem[axis] = fcalloc(f, cnt ? cnt : 1, sizeof *f->mem[axis]);
+    f->by_name[axis] = fcalloc(f, cnt ? cnt : 1, sizeof **f->by_name);
+    f->mrange[axis] = fcalloc(f, cnt ? cnt : 1, sizeof **f->mrange);
     if (!f->mem[axis] || !f->by_name[axis] || !f->mrange[axis]) return -1;
     f->n_mem[axis] = cnt;   /* set first: lmap_close must free whatever we allocated */
     for (uint32_t i = 0; i < cnt; i++, e += LMAP_MEM_ENTRY) {
         uint32_t noff = ld32(e), nlen = ld32(e + 4);
         if ((uint64_t)noff + (uint64_t)nlen > (uint64_t)blob) return -1;
         lmap_member *m = &f->mem[axis][i];
-        m->name = malloc((size_t)nlen + 1);     /* nlen+1u wraps to 0 at UINT32_MAX */
+        m->name = fmalloc(f, (size_t)nlen + 1);     /* nlen+1u wraps to 0 at UINT32_MAX */
         if (!m->name) return -1;
         memcpy(m->name, names + noff, nlen); m->name[nlen] = 0;
         m->length   = ld64(e + 8);
+        if (m->length > (uint64_t)INT64_MAX) return -1;     /* positions are int64 (SPEC 1.2) */
         m->axis_min = ld64(e + 16);
         m->axis_max = ld64(e + 24);
         f->mrange[axis][i].first = ld32(e + 32);
@@ -951,7 +1123,7 @@ static int parse_memdir(lmap_file *f, int axis, const uint8_t *p, size_t n) {
     /* by_name must be a permutation in strictly increasing name order: every name
      * lookup binary-searches it, names are unique, and groups are filled from it. */
     const uint8_t *perm = names + blob;
-    uint8_t *seen = calloc(cnt ? cnt : 1, 1);
+    uint8_t *seen = fcalloc(f, cnt ? cnt : 1, 1);
     if (!seen) return -1;
     int bad = 0;
     for (uint32_t i = 0; i < cnt && !bad; i++) {
@@ -967,32 +1139,53 @@ static int parse_memdir(lmap_file *f, int axis, const uint8_t *p, size_t n) {
 
 lmap_file *lmap_open_io(lmap_io *io, int own_io) {
     lmap_file *f = calloc(1, sizeof *f);
-    if (!f) return NULL;
+    if (!f) { if (own_io) lmap_io_close(io); errno = ENOMEM; return NULL; }
     f->io = io; f->own_io = own_io;
+    /* errno on failure (liftmap.h): ENOTSUP for a newer writer's file, the I/O error for a
+     * read that failed, ENOMEM for an allocation that failed, EINVAL for anything else
+     * this reader refuses */
+    int err = EINVAL;
+#define IO_OK(x) (errno = 0, (x) == 0 || (err = errno ? errno : EIO, 0))
 
     int64_t sz = lmap_io_size(io);
     uint8_t hdr[LMAP_HEADER_SIZE], tr[LMAP_TRAILER_SIZE];
-    if (sz < LMAP_HEADER_SIZE + LMAP_TRAILER_SIZE) goto fail;
-    if (lmap_pread(io, hdr, 0, LMAP_HEADER_SIZE) != 0) goto fail;
+    if (sz < LMAP_HEADER_SIZE) goto fail;
+    if (!IO_OK(lmap_pread(io, hdr, 0, LMAP_HEADER_SIZE))) goto fail;
     if (memcmp(hdr, LMAP_MAGIC, 8) != 0) goto fail;
-    if (lmap_pread(io, tr, sz - LMAP_TRAILER_SIZE, LMAP_TRAILER_SIZE) != 0) goto fail;
-    if (memcmp(tr + 24, LMAP_MAGIC, 8) != 0) goto fail;
+    /* A later major may place everything after the header differently, the trailer
+     * included.  So a file without a version-3 trailer whose major is later is a newer
+     * writer's file.  With one, the header must match the trailer's CRC first: a flipped
+     * bit in a version-3 file's major is damage, not a newer file. */
+    uint32_t major = ld32(hdr + 8);
+    int v3 = sz >= LMAP_HEADER_SIZE + LMAP_TRAILER_SIZE;
+    if (v3 && !IO_OK(lmap_pread(io, tr, sz - LMAP_TRAILER_SIZE, LMAP_TRAILER_SIZE))) goto fail;
+    if (!v3 || memcmp(tr + 24, LMAP_MAGIC, 8) != 0) {
+        if (major > LMAP_FORMAT_MAJOR) err = ENOTSUP;
+        goto fail;
+    }
     /* Verify the header before trusting any field in it.  The feature bits decide how
      * every chunk decodes: a single flipped bit used to make some chunks decode, without
      * complaint, into different runs. */
     if (crc_all(hdr, LMAP_HEADER_SIZE) != ld32(tr + 20)) goto fail;
-    if (ld32(hdr + 8) != LMAP_FORMAT_MAJOR) goto fail;       /* exact: no older reader */
+    if (major != LMAP_FORMAT_MAJOR) {                        /* exact: no older reader */
+        if (major > LMAP_FORMAT_MAJOR) err = ENOTSUP;
+        goto fail;
+    }
     uint64_t feat = ld64(hdr + 16);
-    if (feat & ~LMAP_FEAT_KNOWN) goto fail;                 /* a feature we don't know */
+    if (feat & ~LMAP_FEAT_KNOWN) { err = ENOTSUP; goto fail; }   /* a feature we don't know */
     f->order = (feat & LMAP_FEAT_ORDER_B) ? LMAP_ORDER_B : LMAP_ORDER_A;
     f->a_overlap = (feat & LMAP_FEAT_A_OVERLAP) ? 1 : 0;
+    f->pieces = (feat & LMAP_FEAT_PIECES) ? 1 : 0;
+    /* known bits in a combination this revision forbids: invalid, not a newer writer's (a
+     * revision that gives one a meaning takes a new bit; SPEC 2, Versions) */
     if (f->a_overlap && f->order != LMAP_ORDER_B) goto fail;   /* not encodable in order a */
+    if (f->pieces && f->order != LMAP_ORDER_A) goto fail;      /* pieces: order a only (1.2a) */
     memcpy(f->profile, hdr + 24, 31); f->profile[31] = 0;
     uint64_t foff = ld64(tr), flen = ld64(tr + 8);
     if (foff < LMAP_HEADER_SIZE || flen > (uint64_t)sz || foff > (uint64_t)sz - flen) goto fail;
 
     uint8_t *foot = NULL;
-    if (read_section_body(io, foff, flen, &foot) != 0) goto fail;
+    if (!IO_OK(read_section_body(io, foff, flen, &foot))) goto fail;
     if (crc_all(foot, flen) != ld32(tr + 16)) { free(foot); goto fail; }
 
     /* section table */
@@ -1001,7 +1194,7 @@ lmap_file *lmap_open_io(lmap_io *io, int own_io) {
     uint32_t nsec = ld32(p); p += 4;
     /* Smallest possible entry is 1 id byte + 8 + 8 + 8 + 1 + 1 + 4 = 31 bytes.
      * Reject an inflated count before allocating anything for it. */
-    if ((uint64_t)nsec * 31ull > flen) goto footfail;
+    if ((uint64_t)nsec * 31ull > flen) { free(foot); goto fail; }   /* not footfail: before the pointers below */
     uint8_t *dcrc = NULL, *ma = NULL, *mb = NULL;
     uint8_t *meta = NULL, *ga = NULL, *gb = NULL;
     uint64_t dcrc_n = 0, ma_n = 0, mb_n = 0, meta_n = 0, ga_n = 0, gb_n = 0;
@@ -1045,17 +1238,17 @@ lmap_file *lmap_open_io(lmap_io *io, int own_io) {
         else if (!strncmp(id, "x.", 2)) {       /* application section: remember, load on demand */
             for (uint32_t k = 0; k < f->n_xs; k++) if (!strcmp(f->xs[k].id, id)) goto footfail;
             struct xent *nx = realloc(f->xs, (f->n_xs + 1) * sizeof *nx);
-            if (!nx) goto footfail;
+            if (!nx) { f->nomem = 1; goto footfail; }
             f->xs = nx;
             f->xs[f->n_xs].id = strdup(id);
-            if (!f->xs[f->n_xs].id) goto footfail;
+            if (!f->xs[f->n_xs].id) { f->nomem = 1; goto footfail; }
             f->xs[f->n_xs].off = so; f->xs[f->n_xs].len = sl; f->xs[f->n_xs].crc = scrc;
             f->n_xs++;
             continue;
         } else continue;                          /* unknown section: skip, not an error */
 
         if (*dst) goto footfail;                  /* duplicate id: would leak the first */
-        if (read_section_body(io, so, sl, dst) != 0) goto footfail;
+        if (!IO_OK(read_section_body(io, so, sl, dst))) goto footfail;
         *dstn = sl;
         if (crc_all(*dst, sl) != scrc) goto footfail;
     }
@@ -1077,12 +1270,12 @@ lmap_file *lmap_open_io(lmap_io *io, int own_io) {
         if (f->tot_bytes > f->runs_len || f->tot_runs > nc * (uint64_t)LMAP_MAX_CHUNK_RUNS) goto tablefail;
         size_t np = f->n_pages ? f->n_pages : 1;
         for (int k = 0; k < 3; k++) {
-            if (!(f->pcrc[k] = malloc(np * sizeof *f->pcrc[k]))) goto tablefail;
+            if (!(f->pcrc[k] = fmalloc(f, np * sizeof *f->pcrc[k]))) goto tablefail;
             for (uint32_t pg = 0; pg < f->n_pages; pg++)
                 f->pcrc[k][pg] = ld32(dcrc + 32 + ((size_t)k * f->n_pages + pg) * 4);
         }
-        f->pg_a = calloc(np, sizeof *f->pg_a);     f->pg_ax = calloc(np, sizeof *f->pg_ax);
-        f->pg_bid = calloc(np, sizeof *f->pg_bid); f->pg_bmax = calloc(np, sizeof *f->pg_bmax);
+        f->pg_a = fcalloc(f, np, sizeof *f->pg_a);     f->pg_ax = fcalloc(f, np, sizeof *f->pg_ax);
+        f->pg_bid = fcalloc(f, np, sizeof *f->pg_bid); f->pg_bmax = fcalloc(f, np, sizeof *f->pg_bmax);
         if (!f->pg_a || !f->pg_ax || !f->pg_bid || !f->pg_bmax) goto tablefail;
     }
     if (ma && parse_memdir(f, 0, ma, (size_t)ma_n) != 0) goto tablefail;
@@ -1100,7 +1293,9 @@ lmap_file *lmap_open_io(lmap_io *io, int own_io) {
             covered += m->n;
         }
         if (covered != f->n_chunks) goto tablefail;
-        if (!(f->range_ok[ax] = calloc(f->n_mem[ax] ? f->n_mem[ax] : 1, 1))) goto tablefail;
+        if (!(f->range_ok[ax] = fcalloc(f, f->n_mem[ax] ? f->n_mem[ax] : 1, 1))) goto tablefail;
+        if (f->pieces && !(f->pset[ax] = fcalloc(f, f->n_mem[ax] ? f->n_mem[ax] : 1, sizeof *f->pset[ax])))
+            goto tablefail;
     }
     free(dcrc); free(ma); free(mb); free(meta); free(ga); free(gb);
     return f;
@@ -1110,19 +1305,24 @@ footfail:
 tablefail:
     free(dcrc); free(ma); free(mb); free(meta); free(ga); free(gb);
 fail:
+    if (f->nomem) err = ENOMEM;
     lmap_close(f);      /* honours own_io, so a failed lmap_open_io(io,1) frees io */
+    errno = err;
     return NULL;
+#undef IO_OK
 }
 
 lmap_file *lmap_open(const char *path) {
     lmap_io *io;
-    if (path && strstr(path, "://")) {
+    if (!path) { errno = EINVAL; return NULL; }
+    errno = 0;
+    if (strstr(path, "://")) {
         /* a URL: range requests (HTTP=1 builds), behind the block cache */
         lmap_io *u = lmap_io_open_url(path);
         io = u ? lmap_io_cache(u, 0, 0, 0, 1) : NULL;
-        if (u && !io) lmap_io_close(u);
+        if (u && !io) { lmap_io_close(u); errno = ENOMEM; }
     } else io = lmap_io_open_file(path);
-    if (!io) return NULL;
+    if (!io) { if (!errno) errno = EIO; return NULL; }   /* every failure says why */
     return lmap_open_io(io, 1);   /* takes ownership on success and on failure */
 }
 
@@ -1141,6 +1341,10 @@ void lmap_close(lmap_file *f) {
     free(f->pg_a); free(f->pg_ax); free(f->pg_bid); free(f->pg_bmax);
     for (int k = 0; k < 3; k++) free(f->pcrc[k]);
     free(f->range_ok[0]); free(f->range_ok[1]);
+    for (int ax = 0; ax < 2; ax++) {
+        if (f->pset[ax]) for (uint32_t i = 0; i < f->n_mem[ax]; i++) pset_free(f->pset[ax][i]);
+        free(f->pset[ax]);
+    }
     for (uint32_t i = 0; i < f->n_meta; i++) { free(f->meta[i].k); free(f->meta[i].v); }
     free(f->meta);
     for (int ax = 0; ax < 2; ax++) {
@@ -1209,6 +1413,7 @@ int lmap_group_members(const lmap_file *f, int axis, uint32_t g,
 }
 int         lmap_order(const lmap_file *f)       { return f ? f->order : -1; }
 int         lmap_a_overlap(const lmap_file *f)   { return f ? f->a_overlap : 0; }
+int         lmap_has_pieces(const lmap_file *f)  { return f ? f->pieces : 0; }
 /* ---------------------------------------------------------------- directory pages */
 
 /* Decode and check one dir.a entry.  0 if it is well-formed. */
@@ -1237,8 +1442,9 @@ static int parse_chunk_entry(const lmap_file *f, const uint8_t *e, lmap_chunk *c
         : ((uint64_t)c->clen > (uint64_t)c->rawlen + 16 ||
            (uint64_t)c->rawlen > (uint64_t)LMAP_ZLIB_MAX_RATIO * c->clen + 64)) return -1;
     if (c->off > f->runs_len || c->clen > f->runs_len - c->off) return -1;
-    /* a_min, b_min and base become int64 decode bases. */
-    if (c->a_min > (uint64_t)INT64_MAX || c->b_min > (uint64_t)INT64_MAX ||
+    /* a_min, b_min and base become int64 decode bases, and every extent's end an int64
+     * position: past 2^63 - 1 the arithmetic on it would wrap (SPEC 2.2). */
+    if (c->a_min > (uint64_t)INT64_MAX - c->a_span || c->b_min > (uint64_t)INT64_MAX - c->b_span ||
         c->base > (uint64_t)INT64_MAX) return -1;
     return 0;
 }
@@ -1581,6 +1787,11 @@ struct lmap_cursor {
     uint32_t point_hint;     /* last point lookup's first position, for sweeps */
     chead *heap; uint32_t nheap, capheap;
     lmap_cursor_stats st;
+    /* runs stored as pieces (SPEC 1.2a), joined: a second source merged with the heap.
+     * The pieces' chunks are never opened. */
+    const lmap_hit *jrun; const int64_t *jmax; uint32_t njrun, jnext;
+    const uint32_t *pcid; uint32_t npcid;
+    lmap_hit *own_jrun; int64_t *own_jmax;   /* filtered: the joined runs it keeps */
 };
 
 static inline uint32_t cur_cid(const lmap_cursor *c, uint32_t pos) {
@@ -1596,6 +1807,13 @@ static inline int64_t cur_kmin(const lmap_cursor *c, uint32_t pos) {
 static inline int64_t cur_kend(const lmap_cursor *c, uint32_t pos) {
     const lmap_chunk *k = CH(c->f, cur_cid(c, pos));
     return (int64_t)(c->K ? k->b_min + k->b_span : k->a_min + k->a_span);
+}
+/* is the chunk at view position pos a piece of a joined run (so never opened)? */
+static int cur_is_piece(const lmap_cursor *c, uint32_t pos) {
+    if (!c->npcid) return 0;
+    uint32_t cid = cur_cid(c, pos), lo = 0, hi = c->npcid;
+    while (lo < hi) { uint32_t m = lo + (hi - lo) / 2; if (c->pcid[m] < cid) lo = m + 1; else hi = m; }
+    return lo < c->npcid && c->pcid[lo] == cid;
 }
 static inline int64_t rkey(const lmap_run *r, int K)   { return K ? r->b : r->a; }
 static inline int64_t rother(const lmap_run *r, int K) { return K ? r->a : r->b; }
@@ -1658,6 +1876,129 @@ static int sort_runs_by_key(lmap_run *runs, uint32_t n, int K) {
     return 0;
 }
 
+/* ------------------------------------------------ runs stored as pieces (SPEC 1.2a)
+ *
+ * Only in order a, where an axis-a member's chunks are disjoint on axis a.  A candidate is
+ * a chunk of one run whose a_span equals its b_span; it is a piece when its run is exactly
+ * its extents.  Candidate P links to Q when they have the same members, Q starts on axis
+ * a where P ends, both are pieces of one strand, and Q continues P on axis b in that
+ * strand's direction.  Disjointness leaves at most one candidate starting, and one ending,
+ * at any position of an axis-a member, so the links form simple chains that depend only on
+ * the runs stored -- not on chunk ids, the directory's order, or where a writer cut.  Each
+ * chain of two or more pieces is one run.
+ *
+ * The candidates of one key member are sorted by (other member, a): a successor can only
+ * be the next one.  Two of one member pair that overlap on axis a break order a's
+ * disjointness, so the search fails, as ensure_range fails on axis a (for a key member on
+ * axis b nothing else has checked that pair's axis-a member).  Only candidates with a
+ * neighbour placed to continue them are decoded.  The sort is the one superlinear step. */
+
+static int cmp_hit_key0(const void *x, const void *y);
+static int cmp_hit_key1(const void *x, const void *y);
+
+typedef struct {
+    uint32_t cid, other;
+    int64_t a, b, len;
+    int8_t strand;               /* -1 until decoded; -2 if the run is not the extents */
+    uint8_t succ, pred;          /* linked to the next candidate / from the previous one */
+} pcand;
+
+static int cmp_pcand(const void *x, const void *y) {
+    const pcand *p = x, *q = y;
+    if (p->other != q->other) return p->other < q->other ? -1 : 1;
+    if (p->a != q->a) return p->a < q->a ? -1 : 1;
+    return p->cid < q->cid ? -1 : p->cid > q->cid;
+}
+
+/* Decode a candidate's chunk: its strand, or -2 if the run is not exactly its extents
+ * (then it is no piece).  -1 on a read error. */
+static int pcand_strand(lmap_file *f, pcand *e, lmap_cursor_stats *st) {
+    if (e->strand != -1) return 0;
+    lmap_run r;
+    if (lmap_read_chunk(f, e->cid, &r) != 0) return -1;
+    if (st) st->chunks_decoded++;
+    e->strand = (r.a == e->a && r.b == e->b && r.len == e->len) ? (int8_t)r.strand : -2;
+    return 0;
+}
+
+static pset *find_pieces(lmap_file *f, int K, uint32_t m, lmap_cursor_stats *st) {
+    const lmap_mrange *mr = &f->mrange[K][m];
+    pset *ps = calloc(1, sizeof *ps);
+    pcand *e = malloc((mr->n ? mr->n : 1) * sizeof *e);
+    if (!ps || !e) { free(ps); free(e); return NULL; }
+    uint32_t ne = 0;
+    for (uint32_t k = 0; k < mr->n; k++) {
+        uint32_t cid = K ? DBID(f, mr->first + k) : mr->first + k;
+        const lmap_chunk *c = CH(f, cid);
+        if (c->n_runs != 1 || c->a_span != c->b_span || c->a_span == 0) continue;
+        e[ne].cid = cid; e[ne].other = K ? c->a_member : c->b_member;
+        e[ne].a = (int64_t)c->a_min; e[ne].b = (int64_t)c->b_min; e[ne].len = (int64_t)c->a_span;
+        e[ne].strand = -1; e[ne].succ = e[ne].pred = 0;
+        ne++;
+    }
+    if (ne > 1) qsort(e, ne, sizeof *e, cmp_pcand);
+    /* extents end at most at 2^63 - 1 (parse_chunk_entry), so these sums cannot wrap */
+    int bad = 0;
+    uint32_t nlinks = 0;
+    for (uint32_t i = 0; i + 1 < ne && !bad; i++) {
+        pcand *p = &e[i], *q = &e[i + 1];
+        if (q->other != p->other) continue;
+        if (q->a < p->a + p->len) { bad = 1; break; }           /* overlap: not order a */
+        if (q->a != p->a + p->len) continue;
+        int fwd = q->b == p->b + p->len, rev = q->b + q->len == p->b;
+        if (!fwd && !rev) continue;
+        if (pcand_strand(f, p, st) || pcand_strand(f, q, st)) { bad = 1; break; }
+        if (p->strand < 0 || p->strand != q->strand || !(p->strand ? rev : fwd)) continue;
+        p->succ = q->pred = 1; nlinks++;
+    }
+    if (!bad && nlinks) {
+        ps->run = malloc(nlinks * sizeof *ps->run);
+        ps->kmax = malloc(nlinks * sizeof *ps->kmax);
+        ps->cid = malloc((size_t)2 * nlinks * sizeof *ps->cid);
+        if (!ps->run || !ps->kmax || !ps->cid) bad = 1;
+        for (uint32_t i = 0; !bad && i < ne; i++) {
+            if (e[i].pred || !e[i].succ) continue;              /* chain starts only */
+            lmap_hit *h = &ps->run[ps->n++];
+            uint32_t k = i;
+            h->len = 0;
+            for (;;) {
+                h->len += e[k].len;
+                ps->cid[ps->ncid++] = e[k].cid;
+                if (!e[k].succ) break;
+                k++;
+            }
+            h->a_member = K ? e[i].other : m;
+            h->b_member = K ? m : e[i].other;
+            h->a = e[i].a;
+            h->strand = (uint8_t)e[i].strand;
+            h->b = h->strand ? e[k].b : e[i].b;        /* reverse: the last piece is lowest on b */
+        }
+    }
+    free(e);
+    if (bad) { pset_free(ps); return NULL; }
+    if (ps->n > 1) qsort(ps->run, ps->n, sizeof *ps->run, K ? cmp_hit_key1 : cmp_hit_key0);
+    if (ps->ncid > 1) qsort(ps->cid, ps->ncid, sizeof *ps->cid, cmp_u32);
+    for (uint32_t i = 0; i < ps->n; i++) {
+        int64_t end = (K ? ps->run[i].b : ps->run[i].a) + ps->run[i].len;
+        ps->kmax[i] = (i == 0 || end > ps->kmax[i - 1]) ? end : ps->kmax[i - 1];
+    }
+    return ps;
+}
+
+/* Key member m's joined pieces, found on first use and shared; the range must already be
+ * checked (ensure_range).  NULL on error. */
+static const pset *member_pieces(lmap_file *f, int K, uint32_t m, lmap_cursor_stats *st) {
+    pset *ps = __atomic_load_n(&f->pset[K][m], __ATOMIC_ACQUIRE);
+    if (ps) return ps;
+    if (!(ps = find_pieces(f, K, m, st))) return NULL;
+    pset *exp = NULL;
+    if (!__atomic_compare_exchange_n(&f->pset[K][m], &exp, ps, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pset_free(ps);                       /* another thread installed it first */
+        return exp;
+    }
+    return ps;
+}
+
 typedef struct { uint64_t key; uint32_t cid; } keyed_id;
 static int cmp_keyed_id(const void *x, const void *y) {
     const keyed_id *p = x, *q = y;
@@ -1708,6 +2049,32 @@ lmap_cursor *lmap_cursor_open(lmap_file *f, int key_axis, uint32_t key_member,
             uint64_t e = (uint64_t)cur_kend(c, pos);
             if (pos == 0 || e > run) run = e;
             c->own_pmax[pos] = run;
+        }
+    }
+    if (f->pieces && c->npos) {
+        /* the key member's joined pieces; a filtered view keeps those of its members */
+        const pset *ps = ensure_range(f, key_axis, key_member) ? NULL
+                       : member_pieces(f, key_axis, key_member, &c->st);
+        if (!ps) { lmap_cursor_close(c); return NULL; }
+        c->jrun = ps->run; c->jmax = ps->kmax; c->njrun = ps->n;
+        c->pcid = ps->cid; c->npcid = ps->ncid;
+        if (other && ps->n) {
+            int O = 1 - key_axis;
+            uint8_t *keep = calloc(f->n_mem[O] ? f->n_mem[O] : 1, 1);
+            c->own_jrun = malloc(ps->n * sizeof *c->own_jrun);
+            c->own_jmax = malloc(ps->n * sizeof *c->own_jmax);
+            if (!keep || !c->own_jrun || !c->own_jmax) { free(keep); lmap_cursor_close(c); return NULL; }
+            for (uint32_t i = 0; i < n_other; i++) keep[other[i]] = 1;
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < ps->n; i++) {
+                const lmap_hit *h = &ps->run[i];
+                if (!keep[O ? h->b_member : h->a_member]) continue;
+                int64_t end = (key_axis ? h->b : h->a) + h->len;
+                c->own_jmax[n] = (n == 0 || end > c->own_jmax[n - 1]) ? end : c->own_jmax[n - 1];
+                c->own_jrun[n++] = *h;
+            }
+            free(keep);
+            c->jrun = c->own_jrun; c->jmax = c->own_jmax; c->njrun = n;
         }
     }
     c->hcap = 64;
@@ -1893,20 +2260,33 @@ int lmap_cursor_seek(lmap_cursor *c, int64_t lo, int64_t hi) {
     heap_clear(c);
     c->lo = lo; c->hi = hi;
     c->next_pos = cur_first_above(c, 0, lo);        /* earlier chunks all end <= lo */
+    c->jnext = first_above_i64(c->jmax, c->njrun, lo);   /* and earlier joined runs */
     return 0;
 }
+
+static int cmp_hit_key(const lmap_hit *p, const lmap_hit *q, int K);
 
 int lmap_cursor_next(lmap_cursor *c, lmap_hit *out) {
     if (!c || !out) return -1;
     for (;;) {
+        /* the next joined run overlapping the window: a second source, in the same order */
+        while (c->jnext < c->njrun) {
+            const lmap_hit *j = &c->jrun[c->jnext];
+            int64_t k = c->K ? j->b : j->a;
+            if (k >= c->hi) { c->jnext = c->njrun; break; }
+            if (k + j->len > c->lo) break;
+            c->jnext++;
+        }
+        const lmap_hit *jh = c->jnext < c->njrun ? &c->jrun[c->jnext] : NULL;
         /* open every chunk that could hold a run at or before the current minimum */
         while (c->next_pos < c->npos) {
             int64_t km = cur_kmin(c, c->next_pos);
             if (km >= c->hi) { c->next_pos = c->npos; break; }
             if (c->nheap && km > rkey(&c->heap[0].c->runs[c->heap[0].i], c->K)) break;
+            if (jh && km > (c->K ? jh->b : jh->a)) break;
             uint32_t pos = c->next_pos++;
             c->st.chunks_examined++;
-            if (cur_kend(c, pos) <= c->lo) continue;
+            if (cur_kend(c, pos) <= c->lo || cur_is_piece(c, pos)) continue;
             dchunk *d = acquire(c, pos, c->lo, c->hi);
             if (!d) return -1;
             chead h = { d, first_above_i64(d->mep, d->n, c->lo) };
@@ -1920,12 +2300,21 @@ int lmap_cursor_next(lmap_cursor *c, lmap_hit *out) {
             c->heap[c->nheap++] = h;
             heap_up(c, c->nheap - 1);
         }
-        if (c->nheap == 0) return 0;
-        chead *h = &c->heap[0];
-        const lmap_run *r = &h->c->runs[h->i];
-        out->a = r->a; out->b = r->b; out->len = r->len; out->strand = r->strand;
-        out->a_member = c->K ? h->c->other_member : h->c->key_member;
-        out->b_member = c->K ? h->c->key_member : h->c->other_member;
+        if (c->nheap == 0 && !jh) return 0;
+        lmap_hit top;
+        chead *h = c->nheap ? &c->heap[0] : NULL;
+        if (h) {
+            const lmap_run *r = &h->c->runs[h->i];
+            top.a = r->a; top.b = r->b; top.len = r->len; top.strand = r->strand;
+            top.a_member = c->K ? h->c->other_member : h->c->key_member;
+            top.b_member = c->K ? h->c->key_member : h->c->other_member;
+        }
+        if (jh && (!h || cmp_hit_key(jh, &top, c->K) <= 0)) {
+            *out = *jh;
+            c->jnext++;
+            return 1;
+        }
+        *out = top;
         h->i++;
         if (head_valid(c, h)) heap_down(c, 0);
         else {
@@ -1959,7 +2348,7 @@ int lmap_cursor_point(lmap_cursor *c, int64_t pos, lmap_hit *out, int cap) {
     for (uint32_t p = p0; p < c->npos; p++) {
         if (cur_kmin(c, p) > pos) break;
         c->st.chunks_examined++;
-        if (cur_kend(c, p) <= pos) continue;
+        if (cur_kend(c, p) <= pos || cur_is_piece(c, p)) continue;
         dchunk *d = acquire(c, p, pos, pos + 1);
         if (!d) return -1;
         uint32_t i0 = gallop_i64(d->mep, d->n, pos, d->hint);
@@ -1977,6 +2366,14 @@ int lmap_cursor_point(lmap_cursor *c, int64_t pos, lmap_hit *out, int cap) {
             count++;
         }
         release(c, d);
+    }
+    for (uint32_t j = first_above_i64(c->jmax, c->njrun, pos); j < c->njrun; j++) {
+        const lmap_hit *h = &c->jrun[j];                 /* joined runs covering pos */
+        int64_t k = c->K ? h->b : h->a;
+        if (k > pos) break;
+        if (k + h->len <= pos) continue;
+        if (count < cap) out[count] = *h;
+        count++;
     }
     if (count > 1 && cap > 0) {
         qsort(out, (size_t)(count < cap ? count : cap), sizeof *out, c->K ? cmp_hit_key1 : cmp_hit_key0);
@@ -2006,6 +2403,7 @@ void lmap_cursor_close(lmap_cursor *c) {
         for (uint32_t i = 0; i < c->hcap; i++)
             for (dchunk *d = c->htab[i], *nx; d; d = nx) { nx = d->hnext; free(d->runs); free(d->mep); free(d); }
     free(c->htab); free(c->heap); free(c->own_ids); free(c->own_pmax);
+    free(c->own_jrun); free(c->own_jmax);
     free(c);
 }
 
@@ -2052,8 +2450,9 @@ int lmap_lift(lmap_file *f, int from, uint32_t m, int64_t lo, int64_t hi,
             for (size_t i = 0; i < nh; i++) if (keep[cid[i]]) h[w++] = h[i];
             nh = w;
         }
+        int e = errno;                       /* EOVERFLOW: more spans than lmap_chain takes */
         free(sp); free(cid); free(ci); free(keep);
-        if (rc != 0) { free(h); return -1; }
+        if (rc != 0) { free(h); errno = e; return -1; }
     }
     lmap_lifted *res = malloc((nh ? nh : 1) * sizeof *res);
     if (!res) { free(h); return -1; }
@@ -2145,9 +2544,20 @@ int lmap_verify(lmap_file *f) {
             runs = nr; cap = c->n_runs;
         }
         if (lmap_read_chunk(f, i, runs) != 0) { free(runs); return -1; }
+        /* with pieces (SPEC 1.2a), a one-run chunk's extents are its run: readers find
+         * pieces by their directory entries alone */
+        if (f->pieces && c->n_runs == 1 &&
+            ((uint64_t)runs[0].a != c->a_min || (uint64_t)runs[0].b != c->b_min ||
+             (uint64_t)runs[0].len != c->a_span || (uint64_t)runs[0].len != c->b_span)) { free(runs); return -1; }
     }
     free(runs);
-    return (nruns == f->tot_runs && nbytes == f->tot_bytes) ? 0 : -1;
+    if (nruns != f->tot_runs || nbytes != f->tot_bytes) return -1;
+    /* and the pieces of every member of both axes, as cursors find them: whatever would
+     * make a cursor fail fails here (the checks above already imply it) */
+    for (int ax = 0; f->pieces && ax < 2; ax++)
+        for (uint32_t m = 0; m < f->n_mem[ax]; m++)
+            if (!member_pieces(f, ax, m, NULL)) return -1;
+    return 0;
 }
 
 void lmap_get_stats(const lmap_file *f, lmap_file_stats *st) {
@@ -2157,6 +2567,19 @@ void lmap_get_stats(const lmap_file *f, lmap_file_stats *st) {
     st->chunks = f->n_chunks;
     st->runs = f->tot_runs;               /* recorded in dir.crc; lmap_verify checks them */
     st->payload_bytes = f->tot_bytes;
+}
+
+int lmap_count_runs(lmap_file *f, uint64_t *runs) {
+    if (!f || !runs) return -1;
+    uint64_t n = f->tot_runs;
+    /* each chain of k pieces is stored as k runs and read as one */
+    for (uint32_t m = 0; f->pieces && m < f->n_mem[0]; m++) {
+        const pset *ps = ensure_range(f, 0, m) ? NULL : member_pieces(f, 0, m, NULL);
+        if (!ps || ps->ncid - ps->n > n) return -1;
+        n -= ps->ncid - ps->n;
+    }
+    *runs = n;
+    return 0;
 }
 
 uint32_t lmap_n_app_sections(const lmap_file *f) { return f ? f->n_xs : 0; }

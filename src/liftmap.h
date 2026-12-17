@@ -10,6 +10,13 @@
  * reported, not resolved).  Files are written with a builder, read with a cursor or
  * the one-shot queries, and described by metadata and groups.  See doc/SPEC.md.
  *
+ * Positions are int64_t, so a member is at most 2^63 - 1 long.  In order a a run may be
+ * of any length: one longer than 2^32 - 1 bases is stored as abutting pieces (SPEC 1.2a),
+ * and cursors, queries, lift and coarsen return it whole, as one run, the same wherever
+ * the writer cut it.  Only the stored-chunk level sees the pieces: lmap_read_chunk, the
+ * directory, the file statistics, lmap_cursor_n_chunks, and the cursor and query
+ * statistics.  Order b, whether or not its axis a may overlap, refuses such a run.
+ *
  * Errors: calls return -1 (or NULL) on failure.  The builder keeps a message
  * (lmap_builder_error).  Reading: a file is refused at open if any structure it
  * depends on is inconsistent, and a chunk whose bytes fail their checksum is refused
@@ -52,6 +59,19 @@ typedef struct {
     uint64_t axis_min, axis_max;
 } lmap_member;
 
+/* NULL on failure, with errno:
+ *   ENOTSUP  a liftmap this reader is too old for: a later major version or a feature bit
+ *            it does not know, in a header its CRC confirms, or a later major in a file
+ *            without a version-3 trailer.  A newer writer's file.
+ *   EINVAL   anything else it refuses, damage included: a header that fails its CRC is
+ *            damaged, whatever its major says, and known feature bits in a combination
+ *            this revision forbids (pieces outside order a) are invalid.
+ *   ENOMEM   memory ran out.
+ *   other    a read that failed, as the source reported it (EIO if it gave nothing).  A
+ *            URL that is not found gives ENOENT, one that is forbidden EACCES, and a
+ *            network failure its own errno (EHOSTUNREACH, ECONNREFUSED, ETIMEDOUT, ...).
+ * A file opens without its runs or chunk directories being read, so damage there is found
+ * when a cursor first needs it (or by lmap_verify). */
 lmap_file *lmap_open(const char *path);
 lmap_file *lmap_open_io(lmap_io *io, int own_io);     /* any lmap_io: memory, slice, ... */
 void       lmap_close(lmap_file *f);
@@ -59,6 +79,7 @@ void       lmap_close(lmap_file *f);
 const char *lmap_profile(const lmap_file *f);        /* e.g. "taffy.tui", "hal2.edge" */
 int         lmap_order(const lmap_file *f);           /* LMAP_ORDER_A or LMAP_ORDER_B */
 int         lmap_a_overlap(const lmap_file *f);       /* 1 if axis a may overlap */
+int         lmap_has_pieces(const lmap_file *f);      /* 1 if some run is stored as pieces */
 
 /* Members of one axis (0 = a, 1 = b): ids 0..n-1.  Names are unique per axis; by_rank
  * walks them in name order, and a prefix names a contiguous range of ranks. */
@@ -96,15 +117,25 @@ uint32_t    lmap_n_app_sections(const lmap_file *f);
 const char *lmap_app_section_id(const lmap_file *f, uint32_t i);
 
 typedef struct {
-    uint64_t runs;               /* runs stored */
+    uint64_t runs;               /* runs stored: a run stored as pieces counts each piece */
     uint64_t payload_bytes;      /* compressed run data */
     uint32_t chunks;
 } lmap_file_stats;
 void lmap_get_stats(const lmap_file *f, lmap_file_stats *stats);    /* from the directory */
 
+/* The number of runs as cursors and queries return them, a run stored as pieces counting
+ * once.  In a file without pieces (lmap_has_pieces 0) that is lmap_get_stats' runs, at no
+ * cost.  With pieces it finds them for every axis-a member, as a cursor would: the whole
+ * of dir.a and dir.a.max is read, and the chunks that may be pieces are decoded (one run
+ * each); a cursor opened later on axis a reuses what this found.  0, or -1 on a read error
+ * or damage. */
+int lmap_count_runs(lmap_file *f, uint64_t *runs);
+
 /* Full integrity check: every checksum, and every chunk decoded and checked against its
  * directory entry.  Open never reads the run payload, so this is how to check it all.
- * 0 if intact. */
+ * With pieces it also finds every member's pieces as a cursor would, and refuses a
+ * one-run chunk whose extents are not its run (SPEC 1.2a): a file that passes gives no
+ * cursor an error.  0 if intact. */
 int lmap_verify(lmap_file *f);
 
 /* ------------------------------------------------------------------ cursor
@@ -120,7 +151,24 @@ int lmap_verify(lmap_file *f);
  *                 LMAP_CACHE_ALL keeps everything decoded.
  *
  * Hits are whole runs (not clipped to the window; see lmap_hit_clip), ordered by
- * (key position, other member, other position, len, strand). */
+ * (key position, other member, other position, len, strand).  A run stored as pieces
+ * (SPEC 1.2a) is one hit, of its full length, wherever the window meets it.  In a file
+ * that has pieces (lmap_has_pieces), opening a cursor also finds them: once per key
+ * member, from the directory, decoding only the one-run chunks placed to continue each
+ * other.  That costs something only such files pay:
+ *   - the first cursor on a member loads and checks the member's whole directory range,
+ *     a filtered cursor included (without pieces it loads only the other members'), and
+ *     the decodes count in its chunks_decoded;
+ *   - a damaged chunk among those it decodes makes every cursor keyed on that member
+ *     fail, not only one that reaches the chunk.  A failure is not remembered: the next
+ *     cursor tries again.
+ * Neither applies to a filtered cursor whose filter selects none of the key member's
+ * chunks: it has nothing to read, and opens empty.  lmap_cursor_n_chunks and
+ * chunks_examined count the pieces' chunks.
+ *
+ * Cursors agree -- keyed on either axis, filtered or not -- only in a file lmap_verify
+ * accepts: a cursor checks the directory ranges of its key member and its filter's
+ * members, no others (SPEC 1.2a). */
 
 /* A run: [a, a+len) on axis a of a_member pairs with [b, b+len) on axis b of b_member;
  * strand 1 pairs a+i with b+len-1-i. */
@@ -223,6 +271,7 @@ typedef struct {
     int64_t id, score, bp, n_spans;   /* bp: summed q extent */
 } lmap_chain_info;
 
+/* -1 on error; with errno EOVERFLOW for more than 2^31 - 1 spans (its indices are int32) */
 int lmap_chain(const lmap_span *spans, size_t n, const lmap_chain_params *params,
                int64_t *chain_id, lmap_chain_info **chains, size_t *n_chains);
 int lmap_chain_select(const lmap_span *spans, size_t n, const int64_t *chain_id,
@@ -269,7 +318,9 @@ int lmap_lift(lmap_file *f, int from, uint32_t m, int64_t lo, int64_t hi,
  * diagonal -- so the same base pairs always give the same file.  Each axis-a member's
  * runs are then sorted on a and the storage order chosen: as set (default order a),
  * except that if axis a overlaps the file is written in order b with the overlap flag,
- * or close fails if overlap was not allowed.
+ * or close fails if overlap was not allowed.  In order a a maximal run may be of any
+ * length: one longer than 2^32 - 1 bases is stored as pieces (SPEC 1.2a) and read back
+ * whole.  Order b cannot store such a run, so close fails on one, saying why.
  *
  * Memory: runs are held up to mem_bytes (0 = 1 GiB), then spilled as sorted segments to
  * a temporary file in tmp_dir (NULL = the output's directory), unlinked on creation so
@@ -292,7 +343,7 @@ typedef struct lmap_builder lmap_builder;
 
 typedef struct {
     uint64_t input_runs;          /* as added */
-    uint64_t runs;                /* canonical, as written */
+    uint64_t runs;                /* canonical, as written (a run stored as pieces counts once) */
     uint64_t overlapping_runs;    /* runs overlapping an earlier one of their member on a */
     uint32_t spill_segments;
     int      order;               /* the order written */

@@ -71,13 +71,32 @@ static const lmap_io_backend CURL_BE = { "http", curl_read, curl_close };
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void global_init(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
 
+/* errno for a failed request: not found, forbidden, or the network's own error */
+static int url_errno(CURL *h, CURLcode rc) {
+    long code = 0;
+    switch (rc) {
+    case CURLE_HTTP_RETURNED_ERROR:
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        return code == 404 || code == 410 ? ENOENT : code == 401 || code == 403 ? EACCES : EIO;
+    case CURLE_URL_MALFORMAT:        return EINVAL;
+    case CURLE_UNSUPPORTED_PROTOCOL: return EPROTONOSUPPORT;
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_RESOLVE_PROXY: return EHOSTUNREACH;
+    case CURLE_COULDNT_CONNECT:      return ECONNREFUSED;
+    case CURLE_OPERATION_TIMEDOUT:   return ETIMEDOUT;
+    case CURLE_OUT_OF_MEMORY:        return ENOMEM;
+    default:                         return EIO;
+    }
+}
+
 lmap_io *lmap_io_open_url(const char *url) {
     pthread_once(&once, global_init);
     curl_ctx *c = calloc(1, sizeof *c);
-    if (!c) return NULL;
-    if (!(c->h = curl_easy_init()) || pthread_mutex_init(&c->mu, NULL) != 0) {
+    if (!c) { errno = ENOMEM; return NULL; }
+    int merr = 0;
+    if (!(c->h = curl_easy_init()) || (merr = pthread_mutex_init(&c->mu, NULL)) != 0) {
         if (c->h) curl_easy_cleanup(c->h);
-        free(c); return NULL;
+        free(c); errno = merr ? merr : ENOMEM; return NULL;
     }
     curl_easy_setopt(c->h, CURLOPT_URL, url);
     curl_easy_setopt(c->h, CURLOPT_FOLLOWLOCATION, 1L);
@@ -86,12 +105,13 @@ lmap_io *lmap_io_open_url(const char *url) {
     /* the size, from a HEAD request */
     curl_easy_setopt(c->h, CURLOPT_NOBODY, 1L);
     curl_off_t size = -1;
-    if (curl_easy_perform(c->h) != CURLE_OK ||
-        curl_easy_getinfo(c->h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size) != CURLE_OK || size < 0) {
-        curl_close(c); return NULL;
+    CURLcode rc = curl_easy_perform(c->h);
+    if (rc != CURLE_OK) { int e = url_errno(c->h, rc); curl_close(c); errno = e; return NULL; }
+    if (curl_easy_getinfo(c->h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &size) != CURLE_OK || size < 0) {
+        curl_close(c); errno = EIO; return NULL;          /* no length: ranges cannot be read */
     }
     lmap_io *io = lmap_io_open_backend(&CURL_BE, c, (int64_t)size);
-    if (!io) curl_close(c);
+    if (!io) { curl_close(c); errno = ENOMEM; }
     return io;
 }
 

@@ -133,6 +133,7 @@ typedef struct {
     seqtab ax[2];
     lmap_builder *b;
     int swap;
+    int allow_overlap;
 } importer;
 
 /* One aligned block: [p1, p1+len) on the first-named sequence pairs with [p2, p2+len) on
@@ -310,8 +311,9 @@ static void finish_import(importer *im, const char *out, const char *profile,
         die("%s", lmap_builder_error(w));
     lmap_build_stats st;
     if (lmap_builder_close(im->b, &st))
-        die("%s%s", st.error, st.overlapping_runs ? " (--allow-overlap to accept it, stored in order b; "
-                                                    "--swap to index the other side as axis a)" : "");
+        die("%s%s", st.error, st.overlapping_runs && !im->allow_overlap
+                              ? " (--allow-overlap to accept it, stored in order b; "
+                                "--swap to index the other side as axis a)" : "");
     fprintf(stderr, "liftmap: %" PRIu64 " blocks -> %" PRIu64 " runs, %u + %u sequences, order %c%s%s -> %s\n",
             st.input_runs, st.runs, im->ax[0].n, im->ax[1].n, st.order == LMAP_ORDER_B ? 'b' : 'a',
             st.overlapping_runs ? " (axis a overlaps)" : "",
@@ -436,8 +438,10 @@ static void lift_bed(lmap_file *f, const char *bed, FILE *o, int from_b,
         nin++;
         int32_t m = lmap_member_by_name(f, src, fl[0]);
         lmap_lifted *h = NULL; size_t n = 0;
+        errno = 0;
         if (m >= 0 && lmap_lift(f, src, (uint32_t)m, s, e, lo, &h, &n))
-            die("lift failed on %s:%" PRId64 "-%" PRId64, fl[0], s, e);
+            die("lift failed on %s:%" PRId64 "-%" PRId64 "%s", fl[0], s, e,
+                errno == EOVERFLOW ? ": more than 2^31 - 1 runs overlap it, more than the paralogy filter takes" : "");
         int64_t kept = 0;
         for (size_t k = 0; k < n; k++) {
             if (min_match > 0 && e > s && (double)h[k].aligned_bp < min_match * (double)(e - s)) { nlow++; continue; }
@@ -498,7 +502,12 @@ static void usage(void) {
 
 static lmap_file *open_or_die(const char *path) {
     lmap_file *f = lmap_open(path);
-    if (!f) die("%s is not a readable liftmap file", path);
+    if (!f) {
+        int e = errno;      /* lmap_open's errno says why (liftmap.h) */
+        die("cannot open %s: %s", path,
+            e == ENOTSUP ? "written by a newer liftmap" :
+            e == EINVAL  ? "damaged, or not a liftmap file" : strerror(e));
+    }
     return f;
 }
 
@@ -552,7 +561,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "from-paf") || !strcmp(cmd, "from-chain")) {
         if (npos != 2) usage();
         int paf = !strcmp(cmd, "from-paf");
-        importer im; memset(&im, 0, sizeof im); im.swap = swap;
+        importer im; memset(&im, 0, sizeof im); im.swap = swap; im.allow_overlap = allow_overlap;
         im.b = lmap_builder_open(pos[1], paf ? "paf" : "chain", mem_bytes, tmp_dir);
         if (!im.b) die("cannot write %s", pos[1]);
         lmap_builder_allow_overlap(im.b, allow_overlap);
@@ -628,6 +637,8 @@ int main(int argc, char **argv) {
                lmap_profile(f), lmap_order(f) == LMAP_ORDER_B ? 'b' : 'a', lmap_a_overlap(f) ? "yes" : "no",
                lmap_n_members(f, 0), lmap_n_members(f, 1), fs.chunks, runs, bytes,
                runs ? (double)bytes / (double)runs : 0.0);
+        /* runs counts what is stored: a run longer than 2^32 - 1 counts once per piece */
+        if (lmap_has_pieces(f)) printf("runs_stored_as_pieces\tyes\n");
         for (uint32_t i = 0; i < lmap_meta_count(f); i++) {
             const char *k, *v;
             lmap_meta_at(f, i, &k, &v);

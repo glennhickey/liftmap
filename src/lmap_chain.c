@@ -14,6 +14,7 @@
  */
 #include "liftmap.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -140,7 +141,7 @@ int lmap_chain(const lmap_span *in, size_t n, const lmap_chain_params *params,
     if (!chains || !n_chains || (n && (!in || !chain_id))) return -1;
     *chains = NULL; *n_chains = 0;
     if (n == 0) return 0;
-    if (n > INT32_MAX) return -1;
+    if (n > INT32_MAX) { errno = EOVERFLOW; return -1; }   /* span indices are int32 */
     lmap_chain_params p = params ? *params : (lmap_chain_params)LMAP_CHAIN_PARAMS_DEFAULT;
     cspan *s = malloc(n * sizeof *s);
     tnode *tn = malloc(n * sizeof *tn);

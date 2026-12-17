@@ -54,6 +54,10 @@ static int fail(lmap_builder *b, const char *fmt, ...) {
 
 const char *lmap_builder_error(const lmap_builder *b) { return b ? b->err : "no builder"; }
 
+/* ": " and the writer's reason for its last failure, or "" when it gives none */
+static const char *wsep(const lmap_builder *b) { return b->w && *lmap_writer_error(b->w) ? ": " : ""; }
+static const char *wwhy(const lmap_builder *b) { return b->w ? lmap_writer_error(b->w) : ""; }
+
 lmap_builder *lmap_builder_open(const char *path, const char *profile,
                                 size_t mem_bytes, const char *tmp_dir) {
     if (!path) return NULL;
@@ -107,7 +111,10 @@ int lmap_builder_set_presorted(lmap_builder *b, int on) {
 int32_t lmap_builder_add_member(lmap_builder *b, int axis, const char *name, uint64_t length) {
     if (!b || b->failed || (axis != 0 && axis != 1)) return -1;
     int32_t id = lmap_writer_add_member(b->w, axis, name, length);
-    if (id < 0) return fail(b, "cannot add member %s", name ? name : "(null)"), -1;
+    if (id < 0) {   /* the name cut short: the reason must fit */
+        const char *nm = name ? name : "(null)";
+        return fail(b, "cannot add member %.200s%s%s%s", nm, strlen(nm) > 200 ? "..." : "", wsep(b), wwhy(b)), -1;
+    }
     if (b->n_mem[axis] == b->cap_mem[axis]) {
         uint32_t cap = b->cap_mem[axis] ? b->cap_mem[axis] * 2 : 64;
         uint64_t *nl = realloc(b->len[axis], cap * sizeof *nl);
@@ -239,8 +246,8 @@ static int presorted_flush(lmap_builder *b) {
     b->have_pend = 0;
     brec *p = &b->pend;
     if (lmap_writer_add_run(b->w, p->am, p->bm, p->a, p->b, p->len, p->strand))
-        return fail(b, "writer refused run a_member %u a=%lld len=%lld", p->am, (long long)p->a,
-                    (long long)p->len);
+        return fail(b, "writer refused run a_member %u a=%lld len=%lld%s%s", p->am, (long long)p->a,
+                    (long long)p->len, wsep(b), wwhy(b));
     b->st.runs++;
     return 0;
 }
@@ -438,8 +445,8 @@ static int sink_write(lmap_builder *b, const brec *r, size_t n, void *ctx) {
     (void)ctx;
     for (size_t i = 0; i < n; i++)
         if (lmap_writer_add_run(b->w, r[i].am, r[i].bm, r[i].a, r[i].b, r[i].len, r[i].strand))
-            return fail(b, "writer refused run a_member %u a=%lld len=%lld", r[i].am,
-                        (long long)r[i].a, (long long)r[i].len);
+            return fail(b, "writer refused run a_member %u a=%lld len=%lld%s%s", r[i].am,
+                        (long long)r[i].a, (long long)r[i].len, wsep(b), wwhy(b));
     return 0;
 }
 
@@ -520,6 +527,7 @@ int lmap_builder_close(lmap_builder *b, lmap_build_stats *stats) {
         }
         if (canon) fclose(canon);
     }
+    if (rc == 0 && lmap_writer_flush(b->w) != 0) rc = fail(b, "failed writing %s%s%s", b->path, wsep(b), wwhy(b));
     if (rc == 0 && lmap_writer_close(b->w) != 0) rc = fail(b, "failed writing %s", b->path);
     else if (rc != 0) lmap_writer_abort(b->w);
     b->w = NULL;

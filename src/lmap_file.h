@@ -30,7 +30,21 @@
  * file using a newer feature is rejected by an older reader, never misread. */
 #define LMAP_FEAT_ORDER_B   (1ull << 0)     /* runs within a chunk are in order b */
 #define LMAP_FEAT_A_OVERLAP (1ull << 1)     /* axis a may overlap (order b only; SPEC 1.2) */
-#define LMAP_FEAT_KNOWN     (LMAP_FEAT_ORDER_B | LMAP_FEAT_A_OVERLAP)
+#define LMAP_FEAT_PIECES    (1ull << 2)     /* some runs are stored as pieces (SPEC 1.2a) */
+#define LMAP_FEAT_KNOWN     (LMAP_FEAT_ORDER_B | LMAP_FEAT_A_OVERLAP | LMAP_FEAT_PIECES)
+
+/* The longest stored run, and the widest chunk extent: spans are u32 on disk (SPEC 1.2a,
+ * 2.2).  A longer run is written as pieces.  Test builds only (make check's bin/cap/,
+ * never libliftmap.a) compile with -DLMAP_TEST_RUN_CAP=N, which makes the limit a variable
+ * starting at N, so tiny inputs reach it, and adds a hook that picks each piece's length
+ * (at most the limit; NULL or out of range: the limit) to stand in for other writers. */
+#ifdef LMAP_TEST_RUN_CAP
+extern int64_t lmap_test_run_cap;
+extern int64_t (*lmap_test_piece_len)(int64_t len, int64_t done, int64_t cap);
+#define LMAP_RUN_MAX ((uint64_t)lmap_test_run_cap)
+#else
+#define LMAP_RUN_MAX 0xFFFFFFFFull
+#endif
 
 
 /* One chunk's directory entry, in memory (native types; serialized explicitly). */
@@ -74,13 +88,19 @@ int lmap_writer_set_meta(lmap_writer *w, const char *key, const char *value);
 int32_t lmap_writer_add_group(lmap_writer *w, int axis, const char *name);
 int     lmap_writer_set_member_group(lmap_writer *w, int axis, uint32_t member, uint32_t group);
 
-/* Members must be declared before any run referencing them. Returns member id. */
+/* Members must be declared before any run referencing them. Returns member id, or -1 --
+ * also when the axis already has 2^31 - 1 members, its names would pass 4 GiB in all
+ * (mem.a / mem.b hold the name blob's length as a u32), or length passes 2^63 - 1. */
 int32_t lmap_writer_add_member(lmap_writer *w, int axis, const char *name, uint64_t length);
 
 /* Runs must arrive in axis-a order within a member, without overlap (unless
- * lmap_writer_set_a_overlap), and lie inside both members' lengths; a violating run returns -1 and fails the writer.  The writer
- * closes chunks per SPEC S1.3 (count / bspan / member change) and never lets a chunk
- * span members. */
+ * lmap_writer_set_a_overlap), and lie inside both members' lengths.  A run out of order
+ * returns -1 and fails the writer; one outside its members returns -1 and the writer
+ * goes on.  The writer closes chunks per SPEC S1.3 (count / bspan / member change) and
+ * never lets a chunk span members.  In order a, a run longer than LMAP_RUN_MAX is stored
+ * as abutting pieces of at most that length, each alone in its chunk, and the file is
+ * marked LMAP_FEAT_PIECES (SPEC 1.2a); readers return the pieces as the one run.  In
+ * order b such a run returns -1 and the writer goes on. */
 int lmap_writer_add_run(lmap_writer *w, uint32_t a_member, uint32_t b_member,
                         int64_t a, int64_t b, int64_t len, uint8_t strand);
 
@@ -100,7 +120,17 @@ int lmap_writer_set_order(lmap_writer *w, int order);
  * match on both axes.  Recorded in the header so readers know axis a is not a partial
  * function.  Requires order b (set it first), and only before the first run. */
 int lmap_writer_set_a_overlap(lmap_writer *w);
+/* Write out what is held back: the open chunk (order a), or the buffered axis-a member
+ * (order b).  Close does this itself; a caller that wants lmap_writer_error's reason for
+ * a failure there calls this first, since close frees the writer. */
+int lmap_writer_flush(lmap_writer *w);
 int lmap_writer_close(lmap_writer *w);          /* writes footer+trailer, frees */
+/* Why the latest call failed, or "" if it succeeded: every call clears it first, so it
+ * always belongs to the call that just returned.  Once a failure has failed the writer
+ * (a run out of order, a chunk that could not be written), every later call fails with
+ * "the writer failed earlier: " and that reason.  Not after close or abort, which free
+ * the writer. */
+const char *lmap_writer_error(const lmap_writer *w);
 void lmap_writer_abort(lmap_writer *w);
 
 /* ------------------------------------------------------------------ chunk directory */
@@ -109,7 +139,9 @@ uint32_t          lmap_n_chunks(const lmap_file *f);
 const lmap_chunk *lmap_chunk_at(const lmap_file *f, uint32_t i);
 
 /* Decode chunk i into out[], which must hold lmap_chunk_at(f,i)->n_runs runs.  The
- * chunk's bytes are checked against its directory CRC first; -1 on any mismatch. */
+ * chunk's bytes are checked against its directory CRC first; -1 on any mismatch.  These
+ * are the runs as stored: a run stored as pieces (SPEC 1.2a) comes back one piece per
+ * chunk, not joined as cursors and queries return it. */
 int lmap_read_chunk(lmap_file *f, uint32_t i, lmap_run *out);
 
 #endif /* LMAP_FILE_H */

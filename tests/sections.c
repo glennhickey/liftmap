@@ -1,5 +1,9 @@
-/* sections -- application sections and member-name prefix ranges. */
+/* sections -- application sections, member-name prefix ranges, errno from a failed open,
+ * and the writer's reasons. */
 #include "../src/lmap_file.h"
+#include "../src/lmap_io.h"
+#include <errno.h>
+#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +11,27 @@
 static int fails = 0;
 #define CHECK(what, cond) do { if (!(cond)) { printf("  FAIL %s\n", what); fails++; } \
                                else printf("  ok   %s\n", what); } while (0)
+
+/* a source whose reads fail with EIO, or succeed from a buffer */
+static const uint8_t *io_data; static int64_t io_len; static int io_fail;
+static int64_t io_read(void *ctx, void *buf, int64_t off, int64_t len) {
+    (void)ctx;
+    if (io_fail) { errno = EIO; return -1; }
+    if (off >= io_len) return 0;
+    if (len > io_len - off) len = io_len - off;
+    memcpy(buf, io_data + off, (size_t)len);
+    return len;
+}
+static void io_close(void *ctx) { (void)ctx; }
+static const lmap_io_backend FAILING = { "failing", io_read, io_close };
+
+static void put_file(const char *path, const uint8_t *b, long n) {
+    FILE *fp = fopen(path, "wb"); fwrite(b, 1, (size_t)n, fp); fclose(fp);
+}
+static void fix_header_crc(uint8_t *b, long sz) {
+    uint32_t c = (uint32_t)crc32(0L, b, 64);
+    for (int k = 0; k < 4; k++) b[sz - 32 + 20 + k] = (uint8_t)(c >> (8 * k));
+}
 
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/tmp/lmap_sections_test.lmap";
@@ -302,6 +327,145 @@ int main(int argc, char **argv) {
     while (lmap_cursor_next(gc, &gh) == 1) { ngh++; if (lmap_member_group(f, 0, gh.a_member) != 1) only_a = 0; }
     CHECK("a cursor restricted to a group sees only its members", ngh == 2 && only_a);
     lmap_cursor_close(gc);
+    lmap_close(f);
+
+    /* errno from a failed open: ENOTSUP only for a newer writer's file (a later major, or a
+     * feature bit this reader does not know, its header CRC fixed), EINVAL for damage */
+    printf("open errors:\n");
+    {
+        FILE *fp = fopen(path, "rb");
+        fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+        uint8_t *orig = malloc((size_t)sz);
+        CHECK("reads the file", fread(orig, 1, (size_t)sz, fp) == (size_t)sz);
+        fclose(fp);
+        uint8_t *b = malloc((size_t)sz);
+        /* how: 0 feature bit 3, 1 major 4, 2 major 2, 3 bit 3 without fixing the CRC, 4 magic */
+        const char *what[] = { "an unknown feature bit (CRC fixed): ENOTSUP", "major 4: ENOTSUP",
+                               "major 2: EINVAL", "an unknown feature bit, CRC not fixed (damage): EINVAL",
+                               "a damaged magic: EINVAL" };
+        const int want[] = { ENOTSUP, ENOTSUP, EINVAL, EINVAL, EINVAL };
+        for (int how = 0; how < 5; how++) {
+            memcpy(b, orig, (size_t)sz);
+            if (how == 0 || how == 3) b[16] |= 8;
+            if (how == 1) b[8] = 4;
+            if (how == 2) b[8] = 2;
+            if (how == 4) b[1] ^= 0x20;
+            if (how <= 2) {
+                uint32_t c = (uint32_t)crc32(0L, b, 64);
+                for (int k = 0; k < 4; k++) b[sz - 32 + 20 + k] = (uint8_t)(c >> (8 * k));
+            }
+            fp = fopen(path, "wb"); fwrite(b, 1, (size_t)sz, fp); fclose(fp);
+            errno = 0;
+            lmap_file *g = lmap_open(path);
+            CHECK(what[how], !g && errno == want[how]);
+            lmap_close(g);
+        }
+        fp = fopen(path, "wb"); fwrite(orig, 1, (size_t)sz, fp); fclose(fp);
+        errno = 0;
+        f = lmap_open(path);
+        CHECK("control: the file as written opens", f != NULL);
+        lmap_close(f);
+        CHECK("a missing file: ENOENT", !lmap_open("/nonexistent/liftmap/file") && errno == ENOENT);
+
+        /* a damaged major against a genuine later one: the header CRC decides, when there
+         * is a version-3 trailer to hold it */
+        memcpy(b, orig, (size_t)sz); b[8] ^= 0x80;                      /* one flipped bit */
+        put_file(path, b, sz); errno = 0; f = lmap_open(path);
+        CHECK("one flipped bit in the major, CRC not fixed (damage): EINVAL", !f && errno == EINVAL);
+        lmap_close(f);
+        memcpy(b, orig, (size_t)sz); b[8] = 4; memset(b + sz - 8, 0, 8);   /* no version-3 trailer */
+        put_file(path, b, sz); errno = 0; f = lmap_open(path);
+        CHECK("major 4 with no version-3 trailer (a later layout): ENOTSUP", !f && errno == ENOTSUP);
+        lmap_close(f);
+        put_file(path, b, 64); errno = 0; f = lmap_open(path);
+        CHECK("major 4, the header alone: ENOTSUP", !f && errno == ENOTSUP);
+        lmap_close(f);
+        memcpy(b, orig, (size_t)sz); memset(b + sz - 8, 0, 8);
+        put_file(path, b, sz); errno = 0; f = lmap_open(path);
+        CHECK("major 3 with a damaged trailer: EINVAL", !f && errno == EINVAL);
+        lmap_close(f);
+        put_file(path, orig, 40); errno = 0; f = lmap_open(path);
+        CHECK("a truncated header: EINVAL", !f && errno == EINVAL);
+        lmap_close(f);
+        /* bit 2 (pieces) is order a's alone (SPEC 1.2a): with bit 0 it is invalid, not newer */
+        for (int how = 0; how < 2; how++) {
+            memcpy(b, orig, (size_t)sz); b[16] |= how ? (1 | 2 | 4) : (1 | 4);
+            fix_header_crc(b, sz);
+            put_file(path, b, sz); errno = 0; f = lmap_open(path);
+            CHECK(how ? "bits 0, 1 and 2 (CRC fixed): EINVAL, invalid, not newer" : "bits 0 and 2 (CRC fixed): EINVAL, invalid, not newer",
+                  !f && errno == EINVAL);
+            lmap_close(f);
+        }
+        /* an I/O failure is reported as itself */
+        io_data = orig; io_len = sz; io_fail = 1;
+        lmap_io *io = lmap_io_open_backend(&FAILING, NULL, sz);
+        errno = 0; f = io ? lmap_open_io(io, 1) : NULL;
+        CHECK("a read that fails at open: EIO", io && !f && errno == EIO);
+        lmap_close(f);
+        io_fail = 0;
+        io = lmap_io_open_backend(&FAILING, NULL, sz);
+        f = io ? lmap_open_io(io, 1) : NULL;
+        CHECK("control: the same source, reading, opens", f != NULL);
+        lmap_close(f);
+        put_file(path, orig, sz);
+        free(orig); free(b);
+    }
+
+    /* the writer says why a call failed, and the reason is always the latest call's */
+    printf("writer reasons:\n");
+    w = lmap_writer_open(path, "test");
+    CHECK("no reason before a failure", !strcmp(lmap_writer_error(w), ""));
+    CHECK("an ordinary member is added", lmap_writer_add_member(w, 0, "m", 10) == 0);
+    CHECK("a section id outside x.* is refused, saying so",
+          lmap_writer_add_section(w, "y.z", "z", 1) != 0 && strstr(lmap_writer_error(w), "x."));
+    CHECK("a call that succeeds clears the reason",
+          lmap_writer_add_member(w, 1, "n", 1000) == 0 && !strcmp(lmap_writer_error(w), ""));
+    CHECK("the section refused again", lmap_writer_add_section(w, "y.z", "z", 1) != 0);
+    CHECK("a run past the end of its member: refused with its own reason, not the section's",
+          lmap_writer_add_run(w, 0, 0, 5, 0, 6, 0) != 0 && strstr(lmap_writer_error(w), "past the end") &&
+          !strstr(lmap_writer_error(w), "x."));
+    CHECK("a member of 2^63: refused with its own reason",
+          lmap_writer_add_member(w, 0, "big", (uint64_t)1 << 63) != 0 && strstr(lmap_writer_error(w), "2^63 - 1"));
+    CHECK("a second group of one name: refused with its own reason",
+          lmap_writer_add_group(w, 0, "g") == 0 && lmap_writer_add_group(w, 0, "g") != 0 &&
+          strstr(lmap_writer_error(w), "second group"));
+    CHECK("a run in order: written", lmap_writer_add_run(w, 0, 0, 5, 0, 5, 0) == 0 && !strcmp(lmap_writer_error(w), ""));
+    CHECK("a run that goes backwards fails the writer, saying where",
+          lmap_writer_add_run(w, 0, 0, 2, 10, 1, 0) != 0 && strstr(lmap_writer_error(w), "before 10"));
+    CHECK("every later call fails, giving that reason",
+          lmap_writer_add_run(w, 0, 0, 9, 20, 1, 0) != 0 && strstr(lmap_writer_error(w), "failed earlier") &&
+          strstr(lmap_writer_error(w), "before 10"));
+#define FAILED_EARLIER(call) ((call) != 0 && strstr(lmap_writer_error(w), "failed earlier") && \
+                              strstr(lmap_writer_error(w), "before 10"))
+    CHECK("... add_member too", FAILED_EARLIER(lmap_writer_add_member(w, 0, "late", 10)));
+    CHECK("... and set_params, set_order, set_a_overlap, add_group, set_member_group, set_meta, add_section, flush",
+          FAILED_EARLIER(lmap_writer_set_params(w, 4, 0, LMAP_CODEC_NONE)) &&
+          FAILED_EARLIER(lmap_writer_set_order(w, LMAP_ORDER_A)) &&
+          FAILED_EARLIER(lmap_writer_set_a_overlap(w)) &&
+          FAILED_EARLIER(lmap_writer_add_group(w, 1, "late")) &&
+          FAILED_EARLIER(lmap_writer_set_member_group(w, 0, 0, 0)) &&
+          FAILED_EARLIER(lmap_writer_set_meta(w, "k", "v")) &&
+          FAILED_EARLIER(lmap_writer_add_section(w, "x.late", "", 0)) &&
+          FAILED_EARLIER(lmap_writer_flush(w)));
+#undef FAILED_EARLIER
+    lmap_writer_abort(w);
+
+    /* a run over the cap is stored as pieces in order a only: order b refuses it, saying
+     * why, and the writer goes on (SPEC 1.2a) */
+    printf("long runs in order b:\n");
+    w = lmap_writer_open(path, "test");
+    const int64_t G = (int64_t)1 << 32;
+    CHECK("order b", lmap_writer_set_order(w, LMAP_ORDER_B) == 0 &&
+          lmap_writer_add_member(w, 0, "a", (uint64_t)(4 * G)) == 0 && lmap_writer_add_member(w, 1, "b", (uint64_t)(4 * G)) == 0);
+    CHECK("a run of 2^32 bases in order b: refused, saying only order a stores it",
+          lmap_writer_add_run(w, 0, 0, 0, 0, G, 0) != 0 && strstr(lmap_writer_error(w), "only order a allows"));
+    CHECK("the writer goes on: runs of 2^32 - 1 and 10 are written",
+          lmap_writer_add_run(w, 0, 0, G, G, G - 1, 1) == 0 && lmap_writer_add_run(w, 0, 0, 3 * G, 3 * G, 10, 0) == 0);
+    CHECK("and closes", lmap_writer_close(w) == 0);
+    f = lmap_open(path);
+    uint64_t nr = 0;
+    CHECK("the file holds those two runs, without bit 2",
+          f && !lmap_has_pieces(f) && lmap_verify(f) == 0 && lmap_count_runs(f, &nr) == 0 && nr == 2);
     lmap_close(f);
 
     printf("%s (%d failures)\n", fails ? "FAILURES" : "ALL PASS", fails);

@@ -11,13 +11,19 @@ copy gzipped) and as UCSC chain (built from the base pairs, not from the PAF).  
   * axis-a overlap is refused by default and accepted with --allow-overlap
   * verify passes, and robust's corruption checks pass on a generated file
   * chunks whose streams deflate cannot shrink are written and read back
+  * a file that is not found, over HTTP, says so
 
-usage: python3 tests/test_tools.py [bin_dir]
+With bin/cap (runs capped at CAP bases, so long runs are stored as pieces), a build that
+must be stored in order b is refused when a run is longer than the cap (SPEC 1.2a): that
+is checked, and what depends on the file is skipped.
+
+usage: python3 tests/test_tools.py [bin_dir [CAP]]
 """
 import gzip, os, random, struct, subprocess, sys, tempfile
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), '..', 'bin')
 LM = os.path.join(BIN, 'liftmap')
+CAP = int(sys.argv[2]) if len(sys.argv) > 2 else None
 fails = 0
 
 def check(what, ok):
@@ -31,6 +37,19 @@ def run(*args, ok=True):
     if ok and p.returncode != 0:
         sys.exit(f'liftmap {" ".join(map(str, args))} failed:\n{p.stderr}')
     return p
+
+def build(label, runs, *args):
+    """A build that may be stored in order b: True if it was written.  With a run cap,
+    order b refuses a run longer than the cap (SPEC 1.2a), and only then: the refusal is
+    checked against the expected runs, and False returned so the caller skips the file."""
+    p = run(*args, ok=False)
+    if p.returncode == 0:
+        return True
+    if CAP and 'only order a allows' in p.stderr:
+        check(f'{label}: refused in order b, which holds no run over the cap ({CAP})',
+              any(r[4] > CAP for r in runs) and '--allow-overlap to accept' not in p.stderr)
+        return False
+    sys.exit(f'liftmap {" ".join(map(str, args))} failed:\n{p.stderr}')
 
 # ---------------------------------------------------------------- generation
 
@@ -321,7 +340,9 @@ def http_check(wd, files, qseqs, tseqs, rnd):
             check(f'lift over HTTP equals local ({n_req} range requests for 200 intervals)',
                   a == run('lift', fn, bed, '--max-gap', 20).stdout)
             os.unlink(bed)
-        check('a missing URL is refused', run('info', base + 'nope.lmap', ok=False).returncode != 0)
+        p = run('info', base + 'nope.lmap', ok=False)
+        check('a missing URL is refused, saying it is not found',
+              p.returncode != 0 and 'No such file or directory' in p.stderr)
     finally:
         srv.shutdown()
 
@@ -400,9 +421,9 @@ def main():
     lift_check('a->b', L1, pairs, qseqs, 'a', rnd)
     lift_check('b->a', L1, pairs, tseqs, 'b', rnd)
     S = os.path.join(wd, 's.lmap')
-    run('from-paf', paf, S, '--swap', '--allow-overlap')
     swapped = sorted((t, b, q, a, L, s) for q, a, t, b, L, s in want)
-    check('--swap exchanges the axes', dump(S) == sorted(swapped) or dump(S) == swapped)
+    if build('--swap', want, 'from-paf', paf, S, '--swap', '--allow-overlap'):
+        check('--swap exchanges the axes', dump(S) == sorted(swapped) or dump(S) == swapped)
 
     lift_merge_check('merged lift a->b', L1, pairs, qseqs, 'a', rnd, 30)
     lift_merge_check('merged lift b->a', L1, pairs, tseqs, 'b', rnd, 30)
@@ -415,17 +436,18 @@ def main():
     O = os.path.join(wd, 'o.lmap')
     p = run('from-paf', paf, O, ok=False)
     check('refused without --allow-overlap', p.returncode != 0 and 'overlap' in p.stderr)
-    run('from-paf', paf, O, '--allow-overlap')
-    check(f'with --allow-overlap gives the canonical {len(want)} runs (duplicates collapse)', dump(O) == want)
-    check('stored in order b with the overlap flag',
-          'order\tb' in run('info', O).stdout and 'axis_a_overlaps\tyes' in run('info', O).stdout)
-    for fmt in ('paf', 'chain'):
-        x = os.path.join(wd, f'ort.{fmt}'); y = x + '.lmap'
-        run(f'to-{fmt}', O, x); run(f'from-{fmt}', x, y, '--allow-overlap')
-        check(f'to-{fmt} re-imports to the same runs', dump(y) == want)
-    lift_check('a->b', O, pairs, qseqs, 'a', rnd)
-    lift_check('b->a', O, pairs, tseqs, 'b', rnd)
-    best_check(O, tseqs, 'b', rnd)
+    have_O = build('--allow-overlap', want, 'from-paf', paf, O, '--allow-overlap')
+    if have_O:
+        check(f'with --allow-overlap gives the canonical {len(want)} runs (duplicates collapse)', dump(O) == want)
+        check('stored in order b with the overlap flag',
+              'order\tb' in run('info', O).stdout and 'axis_a_overlaps\tyes' in run('info', O).stdout)
+        for fmt in ('paf', 'chain'):
+            x = os.path.join(wd, f'ort.{fmt}'); y = x + '.lmap'
+            run(f'to-{fmt}', O, x); run(f'from-{fmt}', x, y, '--allow-overlap')
+            check(f'to-{fmt} re-imports to the same runs', dump(y) == want)
+        lift_check('a->b', O, pairs, qseqs, 'a', rnd)
+        lift_check('b->a', O, pairs, tseqs, 'b', rnd)
+        best_check(O, tseqs, 'b', rnd)
 
     print('spilling (the builder over its memory budget):')
     recs = gen_records(rnd, qseqs, tseqs, 400, disjoint_q=False)
@@ -433,13 +455,18 @@ def main():
     want, pairs = canonical_runs(recs)
     paf = os.path.join(wd, 'sp.paf'); write_paf(recs, qseqs, tseqs, paf)
     SP, NS = os.path.join(wd, 'sp.lmap'), os.path.join(wd, 'ns.lmap')
-    p = run('from-paf', paf, SP, '--allow-overlap', '--mem', 1, '--tmp-dir', wd)
-    run('from-paf', paf, NS, '--allow-overlap')
-    check('--mem 1 spills', '(spilled)' in p.stderr)
-    check(f'spilled import gives the canonical {len(want)} runs', dump(SP) == want)
-    check('and the same runs as the in-memory import', dump(SP) == dump(NS))
+    p = run('from-paf', paf, SP, '--allow-overlap', '--mem', 1, '--tmp-dir', wd, ok=False)
+    if p.returncode != 0 and CAP and 'only order a allows' in p.stderr:
+        check(f'spilled: refused in order b, which holds no run over the cap ({CAP})', any(r[4] > CAP for r in want))
+    elif p.returncode != 0:
+        sys.exit(f'liftmap from-paf --mem 1 failed:\n{p.stderr}')
+    else:
+        run('from-paf', paf, NS, '--allow-overlap')
+        check('--mem 1 spills', '(spilled)' in p.stderr)
+        check(f'spilled import gives the canonical {len(want)} runs', dump(SP) == want)
+        check('and the same runs as the in-memory import', dump(SP) == dump(NS))
+        lift_check('spilled a->b', SP, pairs, qseqs, 'a', rnd)
     check('spill files are gone afterwards', not [x for x in os.listdir(wd) if x.startswith('lmap.spill')])
-    lift_check('spilled a->b', SP, pairs, qseqs, 'a', rnd)
 
     print('coarsening:')
     recs = gen_records(rnd, qseqs, tseqs, 60, disjoint_q=True)
@@ -450,13 +477,15 @@ def main():
     for key in ('a', 'b'):
         for gap in (0, 50):
             out = os.path.join(wd, f'co.{key}.{gap}.lmap')
-            run('coarsen', C0, out, '--max-gap', gap, '--key', key)
             want = coarsen_oracle(base, key, gap, lens)
+            if not build(f'coarsen --key {key} --max-gap {gap}', want, 'coarsen', C0, out, '--max-gap', gap, '--key', key):
+                continue
             check(f'coarsen --key {key} --max-gap {gap}: {len(want)} runs match the oracle', dump(out) == want)
             info = run('info', out).stdout
             check(f'  max_gap {gap} recorded, sequences and metadata carried over',
                   f'meta.max_gap\t{gap}' in info and 'meta.axis.a\tquery' in info)
-    check('--max-gap 0 changes nothing', dump(os.path.join(wd, 'co.b.0.lmap')) == base)
+    if os.path.exists(os.path.join(wd, 'co.b.0.lmap')):
+        check('--max-gap 0 changes nothing', dump(os.path.join(wd, 'co.b.0.lmap')) == base)
 
     print('malformed input:')
     bad = os.path.join(wd, 'bad.paf')
@@ -472,7 +501,7 @@ def main():
     check('a sequence given two lengths is refused', run('from-paf', bad, O, ok=False).returncode != 0)
 
     print('over HTTP (range requests):')
-    http_check(wd, [L1, O], qseqs, tseqs, rnd)
+    http_check(wd, [L1, O] if have_O else [L1], qseqs, tseqs, rnd)
 
     robust = os.path.join(BIN, 'robust')
     if os.path.exists(robust):

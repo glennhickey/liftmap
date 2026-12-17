@@ -19,6 +19,8 @@ resolved.
   is a liftmap file, profile `taffy.tui`.
 - **hal2** — the planned modular HAL backend stores each tree node's edge (child genome onto
   parent) as a liftmap file, profile `hal2.edge`.
+- **HAL format 3** stores each genome's branch to its parent (`.hgn`) as a liftmap file,
+  profile `hal.branch`, defined by the HAL format specification.
 
 ## Status
 
