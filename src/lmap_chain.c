@@ -192,6 +192,21 @@ int lmap_chain(const lmap_span *in, size_t n, const lmap_chain_params *params,
                 if (a->ts < b->te) continue;
                 int64_t tg = a->ts - b->te;
                 if (tg > p.max_gap) break;              /* earlier te only widens the gap */
+#ifndef LMAP_CHAIN_FULL_SCAN
+                /* No later candidate can link either.  A link needs its cost below a's score;
+                 * with qg >= 0 (q overlaps were skipped above) and chain_extend >= 0, a gap
+                 * with tg > 0 costs at least chain_open + chain_extend * tg.  The walk goes
+                 * down te within this tm, so tg, and that bound, only grow along it: once the
+                 * bound reaches a's score (>=, as the link needs cost < score) every later
+                 * candidate is refused.  Those skipped would only be passed over or dropped
+                 * (q gap past max_gap), and a node that can never link again changes nothing
+                 * by staying in the tree.  Not bounded: tg = 0 (with qg = 0 too the gap costs
+                 * 0, below chain_open) and chain_extend < 0 (longer gaps cost less).  No new
+                 * overflow: chain_extend * tg <= chain_extend * (qg + tg), which the cost
+                 * computes.  tests/sections.c checks it against the full scan
+                 * (LMAP_CHAIN_FULL_SCAN). */
+                if (tg > 0 && p.chain_extend >= 0 && p.chain_open + p.chain_extend * tg >= a->score) break;
+#endif
                 int64_t g = gap_cost(&p, qg, tg), cand = a->score + d[pc].score - g;
                 if (g < a->score && cand > d[i].score) { d[i].score = cand; d[i].prev = pc; }
             }

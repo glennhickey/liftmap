@@ -8,7 +8,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* lmap_chain's scan without its early break, as lmap_chain_full: "chaining" compares the
+ * two on random spans */
+#define LMAP_CHAIN_FULL_SCAN
+#define lmap_chain lmap_chain_full
+#define lmap_chain_select lmap_chain_select_full
+#include "../src/lmap_chain.c"
+#undef lmap_chain
+#undef lmap_chain_select
+#undef LMAP_CHAIN_FULL_SCAN
+
 static int fails = 0;
+
+/* a fixed-seed generator, so a failure is reproducible */
+static uint64_t rng_state = 88172645463325252ull;
+static uint64_t rng(void) {
+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17;
+    return rng_state;
+}
+static int64_t rnd(int64_t n) { return (int64_t)(rng() % (uint64_t)n); }
 #define CHECK(what, cond) do { if (!(cond)) { printf("  FAIL %s\n", what); fails++; } \
                                else printf("  ok   %s\n", what); } while (0)
 
@@ -279,6 +297,50 @@ int main(int argc, char **argv) {
         int same = 1; for (int i = 0; i < 6; i++) same &= cid2[5 - i] == cid[i];
         CHECK("chain ids do not depend on input order", same);
         free(ci); free(ci2);
+
+        /* the early break against the full scan: random spans, crowded so that gaps,
+         * overlaps and ties are common, under parameters of every sign the break tests
+         * (chain_extend < 0 and 0, chain_open < 0, max_gap 0); scores of length or random,
+         * zero and negative included */
+        const lmap_chain_params ps[] = { LMAP_CHAIN_PARAMS_DEFAULT, { 0, 1, 40 }, { 7, 2, 500 }, { -20, 1, 1000 },
+                                         { 0, 0, 1000 }, { 30, 0, 1000 }, { 5, -1, 1000 }, { 0, 1, 0 } };
+        enum { TRIALS = 300, MAXN = 400 };
+        lmap_span *rs = malloc(MAXN * sizeof *rs);
+        int64_t *ca = malloc(MAXN * sizeof *ca), *cb = malloc(MAXN * sizeof *cb);
+        int differ = 0, linked = 0;
+        for (size_t k = 0; k < sizeof ps / sizeof ps[0]; k++)
+            for (int t = 0; t < TRIALS; t++) {
+                size_t n = 1 + (size_t)rnd(MAXN);
+                int64_t span = 200 + rnd(4000), qs = 0, ts = 0;
+                for (size_t i = 0; i < n; i++) {
+                    lmap_span *x = &rs[i];
+                    int64_t len = 1 + rnd(60);
+                    if (i == 0 || rnd(4) == 0) {   /* a new series, or a stray span */
+                        qs = rnd(span); ts = rnd(span);
+                        x->q_member = (uint32_t)rnd(2); x->t_member = (uint32_t)rnd(3); x->strand = (uint8_t)rnd(2);
+                    } else {                       /* the last one's series, past it on both by a gap */
+                        *x = rs[i - 1];            /* (on the reverse strand, q runs down) */
+                        int64_t qg = rnd(3) == 0 ? rnd(200) : rnd(25);
+                        qs = x->strand ? x->q_start - qg - len : x->q_end + qg;
+                        ts = x->t_end + (rnd(3) == 0 ? rnd(200) : rnd(25));
+                    }
+                    x->q_start = qs; x->q_end = qs + len;
+                    x->t_start = ts; x->t_end = ts + len + (rnd(4) == 0 ? rnd(9) - 4 : 0);
+                    if (x->t_end <= x->t_start) x->t_end = x->t_start + 1;
+                    x->score = rnd(5) == 0 ? rnd(140) - 20 : len;
+                }
+                lmap_chain_info *ia = NULL, *ib = NULL; size_t na = 0, nb = 0;
+                int ra = lmap_chain(rs, n, &ps[k], ca, &ia, &na), rb = lmap_chain_full(rs, n, &ps[k], cb, &ib, &nb);
+                int ok = ra == 0 && rb == 0 && na == nb && memcmp(ca, cb, n * sizeof *ca) == 0;
+                for (size_t i = 0; ok && i < na; i++)
+                    ok = ia[i].id == ib[i].id && ia[i].score == ib[i].score && ia[i].bp == ib[i].bp && ia[i].n_spans == ib[i].n_spans;
+                differ += !ok;
+                linked += ok && na < n;
+                free(ia); free(ib);
+            }
+        printf("  (%d of %d random sets with a chain of two or more)\n", linked, (int)(TRIALS * (sizeof ps / sizeof ps[0])));
+        CHECK("the early break changes nothing: chain ids and chains as the full scan's, 2400 random sets", differ == 0);
+        free(rs); free(ca); free(cb);
     }
 
     /* metadata and groups */
